@@ -1,0 +1,8 @@
+# Copyright (c) 2026 YI JIN <jinyi_2001@foxmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+if BOARD_YTM32B1MD1_XIAOMICYCBERGEER
+
+	# Board-specific defaults can be added after the Xiaomi motor board pins are identified.
+
+endif # BOARD_YTM32B1MD1_XIAOMICYCBERGEER

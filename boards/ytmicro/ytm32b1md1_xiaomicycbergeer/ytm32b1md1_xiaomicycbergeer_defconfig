@@ -1,0 +1,6 @@
+# Copyright (c) 2026 YI JIN <jinyi_2001@foxmail.com>
+# SPDX-License-Identifier: Apache-2.0
+
+CONFIG_SOC_YTM32B1MD1=y
+CONFIG_CLOCK_CONTROL=y
+CONFIG_PINCTRL=y
