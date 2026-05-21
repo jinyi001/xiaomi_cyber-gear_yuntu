@@ -1,145 +1,105 @@
-#include <stdint.h>
 #include <stdio.h>
-
-#include <zephyr/device.h>
-#include <zephyr/devicetree.h>
-#include <zephyr/drivers/gpio.h>
-#include <zephyr/drivers/spi.h>
 #include <zephyr/kernel.h>
+#include <zephyr/drivers/gate_driver/6edl7141.h>
+#include <zephyr/drivers/gate_driver/6edl7141_regs.h>
 
 #define EDL7141_NODE DT_ALIAS(gate_driver0)
-#define EDL7141_REG_CP_CFG 0x1c
-#define EDL7141_CP_CLK_CFG_MASK 0x0003
+static const struct device *const gd = DEVICE_DT_GET(EDL7141_NODE);
 
-/* Application Layer (应用程序层)
- * 从设备树 (Device Tree) 中获取名为 gate_driver0 的 SPI 节点配置。
- * 在这里配置了 SPI 传输的字长为 8 位，高位在前 (MSB)，以及主机模式。
+/* Configuration matching Xiaomi CyberGear hardware:
+ * - 12V PVCC, 6-PWM mode, active freewheeling
+ * - 150/200 mA gate drive, 120ns deadtime
+ * - Current sense on shunt, phase B only, gain 12V
  */
-static const struct spi_dt_spec edl7141_spi = SPI_DT_SPEC_GET(
-	EDL7141_NODE, SPI_WORD_SET(8) | SPI_TRANSFER_MSB | SPI_OP_MODE_MASTER, 0);
-static const struct gpio_dt_spec edl7141_en = GPIO_DT_SPEC_GET(EDL7141_NODE, en_gpios);
+static const struct edl7141_cfg gd_cfg = {
+	.supply_cfg = (EDL7141_PVCC_12V        << EDL7141_SUPPLY_CFG_PVCC_SETPT_Pos) |
+		      (EDL7141_VREF_DVDD_1_4   << EDL7141_SUPPLY_CFG_CS_REF_CFG_Pos) |
+		      (EDL7141_OCP_THR_450     << EDL7141_SUPPLY_CFG_DVDD_OCP_CFG_Pos) |
+		      (EDL7141_DVDD_VSENSE     << EDL7141_SUPPLY_CFG_DVDD_SETPT_Pos) |
+		      (EDL7141_BK_FREQ_500K    << EDL7141_SUPPLY_CFG_BK_FREQ_Pos),
 
-static int edl7141_read_reg(uint8_t addr, uint16_t *value)
+	.pwm_cfg    = (EDL7141_PWM_MODE_6      << EDL7141_PWM_CFG_PWM_MODE_Pos) |
+		      (EDL7141_FREEW_ACTIVE   << EDL7141_PWM_CFG_FREEW_CFG_Pos) |
+		      (EDL7141_BRAKE_LOW      << EDL7141_PWM_CFG_BRAKE_CFG_Pos),
+
+	.sensor_cfg = (EDL7141_HALL_DEGLITCH_640ns << EDL7141_SENSOR_CFG_HALL_DEGLITCH_Pos) |
+		      (EDL7141_OTS_EN          << EDL7141_SENSOR_CFG_OTS_DIS_Pos),
+
+	.wd_cfg     = (EDL7141_WD_DIS          << EDL7141_WD_CFG_WD_EN_Pos),
+	.wd_cfg2    = 0,
+
+	.idrive_cfg = (EDL7141_IDRIVE_150mA    << EDL7141_IDRIVE_CFG_IHS_SRC_Pos) |
+		      (EDL7141_IDRIVE_200mA   << EDL7141_IDRIVE_CFG_IHS_SINK_Pos) |
+		      (EDL7141_IDRIVE_150mA   << EDL7141_IDRIVE_CFG_ILS_SRC_Pos) |
+		      (EDL7141_IDRIVE_200mA   << EDL7141_IDRIVE_CFG_ILS_SINK_Pos),
+
+	.idrive_pre_cfg = (EDL7141_PRE_300mA   << EDL7141_IDRIVE_PRE_CFG_I_PRE_SRC_Pos) |
+			  (EDL7141_PRE_500mA   << EDL7141_IDRIVE_PRE_CFG_I_PRE_SINK_Pos) |
+			  (1U                  << EDL7141_IDRIVE_PRE_CFG_I_PRE_EN_Pos),
+
+	.tdrive_src_cfg  = (EDL7141_TDRIVE_NS(100) << EDL7141_TDRIVE_SRC_TDRIVE1_Pos) |
+			   (EDL7141_TDRIVE_NS(550) << EDL7141_TDRIVE_SRC_TDRIVE2_Pos),
+
+	.tdrive_sink_cfg = (EDL7141_TDRIVE_NS(500) << EDL7141_TDRIVE_SINK_TDRIVE3_Pos) |
+			   (EDL7141_TDRIVE_NS(200) << EDL7141_TDRIVE_SINK_TDRIVE4_Pos),
+
+	.dt_cfg     = (EDL7141_DT_NS(120)      << EDL7141_DT_CFG_DT_RISE_Pos) |
+		      (EDL7141_DT_NS(120)      << EDL7141_DT_CFG_DT_FALL_Pos),
+
+	.cp_cfg     = (EDL7141_CP_CLK_781K     << EDL7141_CP_CFG_CP_CLK_CFG_Pos),
+
+	.csamp_cfg  = (EDL7141_CS_GAIN_12V     << EDL7141_CSAMP_CFG_CS_GAIN_Pos) |
+		      (EDL7141_CS_GAIN_PROG_DIG << EDL7141_CSAMP_CFG_CS_GAIN_ANA_Pos) |
+		      (0x2U                    << EDL7141_CSAMP_CFG_CS_EN_Pos) | /* phase B */
+		      (EDL7141_CS_DEGLITCH_8us << EDL7141_CSAMP_CFG_CS_OCP_DEGLITCH_Pos),
+
+	.csamp_cfg2 = (EDL7141_CS_MODE_SHUNT_RES << EDL7141_CSAMP_CFG2_CS_MODE_Pos) |
+		      (EDL7141_CS_AUTOZERO_INT   << EDL7141_CSAMP_CFG2_CS_AZ_CFG_Pos),
+
+	.adc_cfg    = 0,
+};
+
+static void on_fault(const struct device *dev, uint16_t flags, void *user_data)
 {
-	/* 构建 Zephyr 标准的 SPI 发送和接收缓冲区。
-	 * tx_buf 存放发送指令，rx_buf 用于存放从硬件读回的数据。
-	 */
-	uint8_t tx_buf[3] = { addr & 0x7f, 0xff, 0xff };
-	uint8_t rx_buf[3] = { 0 };
-	const struct spi_buf tx_spi_buf = {
-		.buf = tx_buf,
-		.len = sizeof(tx_buf),
-	};
-	const struct spi_buf rx_spi_buf = {
-		.buf = rx_buf,
-		.len = sizeof(rx_buf),
-	};
-	const struct spi_buf_set tx = {
-		.buffers = &tx_spi_buf,
-		.count = 1,
-	};
-	const struct spi_buf_set rx = {
-		.buffers = &rx_spi_buf,
-		.count = 1,
-	};
-	int ret;
+	ARG_UNUSED(user_data);
 
-	/* 调用 Zephyr SPI 子系统 API (Zephyr SPI API Layer) 的抽象接口。
-	 * spi_transceive_dt 会根据设备树的配置，将请求向下路由到特定的硬件驱动实现 (spi_ytm32.c)。
-	 */
-	ret = spi_transceive_dt(&edl7141_spi, &tx, &rx);
-	if (ret < 0) {
-		return ret;
+	if (flags & EDL7141_CB_FAULT_CHIP_RESET) {
+		printf("6EDL7141 unexpected chip reset!\n");
+		return;
 	}
-
-	*value = ((uint16_t)rx_buf[1] << 8) | rx_buf[2];
-	return 0;
-}
-
-static int edl7141_write_reg(uint8_t addr, uint16_t value)
-{
-	uint8_t tx_buf[3] = { 0x80 | (addr & 0x7f), value >> 8, value };
-	const struct spi_buf tx_spi_buf = {
-		.buf = tx_buf,
-		.len = sizeof(tx_buf),
-	};
-	const struct spi_buf_set tx = {
-		.buffers = &tx_spi_buf,
-		.count = 1,
-	};
-
-	/* 同样调用 Zephyr SPI 子系统 API，仅写入而不关心读取结果 */
-	return spi_write_dt(&edl7141_spi, &tx);
+	printf("6EDL7141 fault: 0x%04x%s%s%s%s%s%s\n", flags,
+	       (flags & EDL7141_CB_FAULT_OTS)      ? " OTS"      : "",
+	       (flags & EDL7141_CB_FAULT_OTW)      ? " OTW"      : "",
+	       (flags & EDL7141_CB_FAULT_CP)        ? " CP"        : "",
+	       (flags & EDL7141_CB_FAULT_DVDD_UV)  ? " DVDD_UV"  : "",
+	       (flags & EDL7141_CB_FAULT_DVDD_OV)  ? " DVDD_OV"  : "",
+	       (flags & EDL7141_CB_FAULT_WD)        ? " WD"        : "");
 }
 
 int main(void)
 {
-	uint16_t original;
-	uint16_t updated;
-	uint16_t readback;
 	int ret;
 
-	/* printf("Hello World! %s\n", CONFIG_BOARD_TARGET); */
-
-	if (!gpio_is_ready_dt(&edl7141_en)) {
-		printf("6EDL7141 EN_DRV GPIO is not ready\n");
+	if (!device_is_ready(gd)) {
+		printf("6EDL7141 device not ready\n");
 		return 0;
 	}
 
-	ret = gpio_pin_configure_dt(&edl7141_en, GPIO_OUTPUT_ACTIVE);
+	edl7141_fault_cb_register(gd, on_fault, NULL);
+
+	ret = edl7141_init(gd, &gd_cfg);
 	if (ret < 0) {
-		printf("6EDL7141 EN_DRV configure failed: %d\n", ret);
+		printf("6EDL7141 init failed: %d\n", ret);
 		return 0;
 	}
 
-	k_msleep(5);
+	printf("6EDL7141 init OK, DEVICE_ID=0x%04x\n",
+	       edl7141_shadow_read(gd, EDL7141_REG_DEVICE_ID));
 
-	if (!spi_is_ready_dt(&edl7141_spi)) {
-		printf("6EDL7141 SPI device is not ready: bus=%d cs_gpio=%d\n",
-		       device_is_ready(edl7141_spi.bus),
-		       spi_cs_is_gpio(&edl7141_spi.config) ?
-		       gpio_is_ready_dt(&edl7141_spi.config.cs.gpio) : -1);
-		return 0;
+	while (1) {
+		edl7141_update(gd);
+		k_msleep(1);
 	}
-
-	ret = edl7141_read_reg(EDL7141_REG_CP_CFG, &original);
-	if (ret < 0) {
-		printf("6EDL7141 CP_CFG read failed: %d\n", ret);
-		return 0;
-	}
-
-	updated = (original & ~EDL7141_CP_CLK_CFG_MASK) |
-		(((original & EDL7141_CP_CLK_CFG_MASK) + 1U) & EDL7141_CP_CLK_CFG_MASK);
-
-	ret = edl7141_write_reg(EDL7141_REG_CP_CFG, updated);
-	if (ret < 0) {
-		printf("6EDL7141 CP_CFG write failed: %d\n", ret);
-		return 0;
-	}
-
-	ret = edl7141_read_reg(EDL7141_REG_CP_CFG, &readback);
-	if (ret < 0) {
-		printf("6EDL7141 CP_CFG readback failed: %d\n", ret);
-		return 0;
-	}
-
-	printf("6EDL7141 CP_CFG original=0x%04x written=0x%04x readback=0x%04x\n",
-	       original, updated, readback);
-
-	ret = edl7141_write_reg(EDL7141_REG_CP_CFG, original);
-	if (ret < 0) {
-		printf("6EDL7141 CP_CFG restore failed: %d\n", ret);
-		return 0;
-	}
-
-	ret = edl7141_read_reg(EDL7141_REG_CP_CFG, &readback);
-	if (ret < 0) {
-		printf("6EDL7141 CP_CFG restore readback failed: %d\n", ret);
-		return 0;
-	}
-
-	printf("6EDL7141 CP_CFG restored=0x%04x readback=0x%04x %s\n",
-	       original, readback, readback == original ? "OK" : "MISMATCH");
 
 	return 0;
 }
