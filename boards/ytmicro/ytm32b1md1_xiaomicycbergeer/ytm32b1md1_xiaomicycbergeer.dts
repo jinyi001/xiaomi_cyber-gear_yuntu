@@ -56,7 +56,48 @@
 		reg = <0>;
 		spi-max-frequency = <1000000>;
 		spi-cpha;
-		en-gpios = <&gpioa 3 GPIO_ACTIVE_HIGH>;
+		en-gpios    = <&gpioa 3 GPIO_ACTIVE_HIGH>;
 		fault-gpios = <&gpiob 4 GPIO_ACTIVE_LOW>;
+
+		/*
+		 * Register values computed from <zephyr/dt-bindings/gate_driver/6edl7141.h>.
+		 * See that header for field positions and value constants.
+		 */
+
+		/* PVCC=12V | CS_REF=DVDD/4 | OCP_THR=450mA | DVDD=sense | BK=500kHz */
+		supply-cfg      = <0x000C>;
+
+		/* 6-PWM | active freewheeling | brake-low */
+		pwm-cfg         = <0x0000>;
+
+		/* Hall deglitch 640ns | OTS enabled */
+		sensor-cfg      = <0x0001>;
+
+		/* watchdog disabled */
+		wd-cfg          = <0x0000>;
+
+		/* HS: src=150mA / sink=200mA | LS: src=150mA / sink=200mA */
+		idrive-cfg      = <0x8787>;
+
+		/* pre-charge: src=300mA / sink=500mA | enabled */
+		idrive-pre-cfg  = <0x0132>;
+
+		/* TDRIVE1=100ns | TDRIVE2=550ns */
+		tdrive-src-cfg  = <0x1A04>;
+
+		/* TDRIVE3=500ns | TDRIVE4=200ns */
+		tdrive-sink-cfg = <0x0918>;
+
+		/* dead-time: rise=120ns | fall=120ns */
+		dt-cfg          = <0x0505>;
+
+		/* charge pump 781kHz */
+		cp-cfg          = <0x0000>;
+
+		/* gain=12V | prog-digital | phase-B | OCP deglitch=8us */
+		csamp-cfg       = <0x3023>;
+
+		/* shunt-resistor mode | internal auto-zero */
+		csamp-cfg2      = <0x0200>;
 	};
 };
