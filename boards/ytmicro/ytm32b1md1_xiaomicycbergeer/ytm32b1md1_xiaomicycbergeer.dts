@@ -5,6 +5,8 @@
 
 /dts-v1/;
 #include <ytmicro/ytm32/ytm32b1md1.dtsi>
+#include <zephyr/dt-bindings/pinctrl/ytm32b1md1-pinctrl.h>
+#include <zephyr/dt-bindings/gpio/gpio.h>
 
 / {
 	model = "Xiaomi CYC Bergeer YTM32B1MD1 board";
@@ -13,5 +15,48 @@
 	chosen {
 		zephyr,sram = &sram0;
 		zephyr,flash = &flash0;
+	};
+
+	aliases {
+		gate-driver0 = &gate_driver0;
+	};
+};
+
+&pinctrl {
+	spi3_default: spi3_default {
+		group1 {
+			pinmux = <YTM32_PTA12_SPI3_SCK>,
+				 <YTM32_PTA10_SPI3_SOUT>,
+				 <YTM32_PTA11_SPI3_SIN>;
+		};
+	};
+};
+
+&gpioa {
+	status = "okay";
+};
+
+&gpiob {
+	status = "okay";
+};
+
+&gpioe {
+	status = "okay";
+};
+
+&spi3 {
+	status = "okay";
+	pinctrl-0 = <&spi3_default>;
+	pinctrl-names = "default";
+	cs-gpios = <&gpioe 1 GPIO_ACTIVE_LOW>,
+		   <&gpioa 13 GPIO_ACTIVE_LOW>;
+
+	gate_driver0: gate-driver@0 {
+		compatible = "infineon,6edl7141";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+		spi-cpha;
+		en-gpios = <&gpioa 3 GPIO_ACTIVE_HIGH>;
+		fault-gpios = <&gpiob 4 GPIO_ACTIVE_LOW>;
 	};
 };
