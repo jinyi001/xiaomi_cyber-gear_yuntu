@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
+
+source "Kconfig.zephyr"
+
+config YTM32_TESTS
+	bool
+	default y
+	select GPIO

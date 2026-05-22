@@ -1,4 +1,7 @@
 build/
+.cache/
+tests/.cache/
+tests/build*/
 *.pyc
 __pycache__/
 .cmake/

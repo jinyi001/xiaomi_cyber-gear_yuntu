@@ -1,0 +1,28 @@
+/*
+ * Test-only DTS overlay.
+ *
+ * CAN0: software loopback uses no external bus, but the driver still applies
+ * pinctrl during init.  No transceiver is required for these CAN tests.
+ * ADC0: enables the peripheral for init/driver tests; actual channel
+ *       reading requires an external analog signal on the relevant pin.
+ */
+
+&pinctrl {
+	can0_default: can0_default {
+		group1 {
+			pinmux = <YTM32_PTB0_CAN0_RX>,
+				 <YTM32_PTB1_CAN0_TX>;
+		};
+	};
+};
+
+&can0 {
+	status = "okay";
+	pinctrl-0 = <&can0_default>;
+	pinctrl-names = "default";
+};
+
+&adc0 {
+	status = "okay";
+	#io-channel-cells = <1>;
+};

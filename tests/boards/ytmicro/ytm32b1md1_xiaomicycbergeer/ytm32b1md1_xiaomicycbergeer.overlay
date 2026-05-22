@@ -1,0 +1,16 @@
+/*
+ * Test-only DTS overlay.
+ *
+ * CAN0: software loopback — no transceiver required, no pinctrl needed.
+ * ADC0: enables the peripheral for init/driver tests; actual channel
+ *       reading requires an external analog signal on the relevant pin.
+ */
+
+&can0 {
+	status = "okay";
+};
+
+&adc0 {
+	status = "okay";
+	#io-channel-cells = <1>;
+};

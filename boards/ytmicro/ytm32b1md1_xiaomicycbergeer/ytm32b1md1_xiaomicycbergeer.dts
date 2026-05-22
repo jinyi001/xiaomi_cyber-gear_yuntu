@@ -19,6 +19,8 @@
 
 	aliases {
 		gate-driver0 = &gate_driver0;
+		encoder0 = &encoder0;
+		motor-pwm = &etmr0;
 	};
 };
 
@@ -28,6 +30,19 @@
 			pinmux = <YTM32_PTA12_SPI3_SCK>,
 				 <YTM32_PTA10_SPI3_SOUT>,
 				 <YTM32_PTA11_SPI3_SIN>;
+		};
+	};
+
+	/* TODO: verify pin assignment against board schematic before powering
+	 * motor.  PTB12-PTB17 are one possible eTMR0 CH0-CH5 mapping. */
+	etmr0_default: etmr0_default {
+		group1 {
+			pinmux = <YTM32_PTB12_eTMR0_CH0>,
+				 <YTM32_PTB13_eTMR0_CH1>,
+				 <YTM32_PTB14_eTMR0_CH2>,
+				 <YTM32_PTB15_eTMR0_CH3>,
+				 <YTM32_PTB16_eTMR0_CH4>,
+				 <YTM32_PTB17_eTMR0_CH5>;
 		};
 	};
 };
@@ -41,6 +56,11 @@
 };
 
 &gpioe {
+	status = "okay";
+};
+
+/* Enable DMA controller; SPI3 picks up ch6/ch7 from the dtsi defaults. */
+&dma0 {
 	status = "okay";
 };
 
@@ -100,4 +120,24 @@
 		/* shunt-resistor mode | internal auto-zero */
 		csamp-cfg2      = <0x0200>;
 	};
+
+	encoder0: encoder@1 {
+		compatible = "ams,as5047p";
+		reg = <1>;
+		spi-max-frequency = <10000000>;
+		spi-cpha;
+	};
+};
+
+&etmr0 {
+	status = "okay";
+	pinctrl-0 = <&etmr0_default>;
+	pinctrl-names = "default";
+	/* prescaler 0 → divide by 1; FIRC 48 MHz → 48 MHz timer clock */
+	ytmicro,prescaler = <0>;
+	/* Complementary pairs: CH0/CH1, CH2/CH3, CH4/CH5 */
+	ytmicro,complementary-channels-mask = <0x15>;
+	/* Dead-time handled by 6EDL7141 hardware; set to 0 here */
+	ytmicro,deadtime-ns = <0>;
+	ytmicro,pwm-frequency-hz = <20000>;
 };
