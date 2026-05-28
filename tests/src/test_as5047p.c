@@ -83,13 +83,14 @@ ZTEST(as5047p, test_static_angle_stable)
 
 	struct sensor_value first;
 
-	sensor_sample_fetch(dev);
+	zassert_equal(sensor_sample_fetch(dev), 0, "initial fetch failed");
 	sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &first);
 
 	for (int i = 0; i < 10; i++) {
 		struct sensor_value cur;
 
-		sensor_sample_fetch(dev);
+		zassert_equal(sensor_sample_fetch(dev), 0,
+			      "fetch %d failed (SPI error?)", i);
 		sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &cur);
 
 		/* Compare integer-degree portion; wrap-around at 359→0 tolerated */
@@ -106,12 +107,16 @@ ZTEST(as5047p, test_static_angle_stable)
 	}
 }
 
-/* Angle cache thread: starts, reads once, value changes from initial 0. */
+/* Angle cache thread: starts, reads once, value is populated from hardware. */
 ZTEST(as5047p, test_angle_cache_updates)
 {
 	const struct device *dev = enc_dev();
 
 	zassume_true(device_is_ready(dev), "AS5047P not ready");
+
+	/* Verify a direct fetch works before testing the cache thread */
+	zassert_equal(sensor_sample_fetch(dev), 0,
+		      "sensor_sample_fetch failed — SPI issue, cache test meaningless");
 
 	/* Access the angle_cache via its public API */
 	extern void angle_cache_start(const struct device *enc);
@@ -125,9 +130,6 @@ ZTEST(as5047p, test_angle_cache_updates)
 
 	float deg = angle_cache_get_mech_deg();
 
-	/* Any value in [0, 360) is valid — just verify it isn't the
-	 * uninitialised zero that persists when no read has happened yet.
-	 * We use > -0.5 instead of >= 0 to allow for float rounding at 0°. */
-	zassert_true(deg > -0.5f && deg < 360.0f,
+	zassert_true(deg >= 0.0f && deg < 360.0f,
 		     "angle_cache returned %f (expected [0, 360))", (double)deg);
 }

@@ -1,0 +1,10 @@
+tests:
+  app.tests.bringup:
+    tags: bringup hw
+    platform_allow:
+      - ytm32b1md1_xiaomicycbergeer
+    harness: ztest
+    harness_config:
+      type: one_line
+      regex:
+        - "PROJECT EXECUTION SUCCESSFUL"

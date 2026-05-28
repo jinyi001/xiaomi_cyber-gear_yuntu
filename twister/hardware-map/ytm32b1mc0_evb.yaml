@@ -1,0 +1,6 @@
+- connected: true
+  id: '602712917'
+  platform: ytm32b1mc0_evb
+  product: J-Link
+  runner: jlink
+  serial: null

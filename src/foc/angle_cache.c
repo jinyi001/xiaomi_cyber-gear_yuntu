@@ -17,6 +17,7 @@
 #define READ_INTERVAL_US 500
 
 static atomic_t g_mech_deg_bits = ATOMIC_INIT(0);
+static atomic_t g_started = ATOMIC_INIT(0);
 static const struct device *g_enc;
 
 static void angle_reader_thread(void *p1, void *p2, void *p3)
@@ -50,6 +51,10 @@ static struct k_thread angle_reader_tid;
 
 void angle_cache_start(const struct device *enc)
 {
+	if (atomic_cas(&g_started, 0, 1) == false) {
+		return;
+	}
+
 	g_enc = enc;
 	k_thread_create(&angle_reader_tid, angle_reader_stack,
 			K_THREAD_STACK_SIZEOF(angle_reader_stack),

@@ -4,3 +4,6 @@
 CONFIG_SOC_YTM32B1MD1=y
 CONFIG_CLOCK_CONTROL=y
 CONFIG_PINCTRL=y
+
+# FXOSC is absent on the Xiaomi CyberGear board; CMU resets the chip on fault.
+CONFIG_CLOCK_CONTROL_YTM32_CMU=n
