@@ -40,4 +40,4 @@ else()
     )
 endif()
 
-target_sources(app PRIVATE ${TEST_SOURCES})
+target_sources(app PRIVATE ${TEST_SOURCES} src/fault_reboot.c)
