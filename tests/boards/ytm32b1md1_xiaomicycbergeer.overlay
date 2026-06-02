@@ -5,6 +5,8 @@
  * pinctrl during init.  No transceiver is required for these CAN tests.
  * ADC0: enables the peripheral for init/driver tests; actual channel
  *       reading requires an external analog signal on the relevant pin.
+ * eTMR0: autostart required for trigger_chain stage1+ (counter must run to
+ *        emit INIT_TRIG; board DTS leaves counter stopped by default).
  */
 
 &pinctrl {
@@ -25,4 +27,8 @@
 &adc0 {
 	status = "okay";
 	#io-channel-cells = <1>;
+};
+
+&etmr0 {
+	ytmicro,autostart;
 };

@@ -64,6 +64,21 @@
 	status = "okay";
 };
 
+/* ADC0 DMA + hardware-trigger resources for this board (eTMR→TMU→ADC chain).
+ * DMA ch8, DMA_REQ_ADC0=42 (ch0~ch7 reserved for SPI0~SPI3).
+ * TMU trigger: eTMR0 INIT-match (slot 22); EXT_TRIG(23) does not deliver
+ * the eTMR trigger on MD1 even though ME0 factory code uses it.
+ * CIM trigger select=2: TMU output synchronised by ADC functional clock
+ * (bus-clock sync =1 can drop the edge). See RM §29.4.3.4.
+ */
+&adc0 {
+	dmas = <&dma0 8 42>;
+	dma-names = "rx";
+	ytmicro,hw-trigger-source = <YTM32_TMU_SRC_ETMR0_INIT_TRIG>;
+	ytmicro,tmu = <&tmu0>;
+	ytmicro,cim-trigger-select = <2>;
+};
+
 &spi3 {
 	status = "okay";
 	pinctrl-0 = <&spi3_default>;
@@ -140,4 +155,8 @@
 	/* Dead-time handled by 6EDL7141 hardware; set to 0 here */
 	ytmicro,deadtime-ns = <0>;
 	ytmicro,pwm-frequency-hz = <20000>;
+	/* Emit INIT-match output trigger to drive the eTMR0_INIT_TRIG TMU source
+	 * for ADC phase-current sampling on MD1.
+	 */
+	ytmicro,adc-sync-trigger;
 };
