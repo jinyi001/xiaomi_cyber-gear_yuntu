@@ -20,15 +20,26 @@ if(DEFINED ZTEST_SUITE_FILTER)
         set(TEST_SOURCES src/test_as5047p.c ../src/foc/angle_cache.c)
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "gate_driver")
         set(TEST_SOURCES src/test_6edl7141.c)
+    elseif("${ZTEST_SUITE_FILTER}" STREQUAL "shared_bus")
+        set(TEST_SOURCES src/test_shared_bus.c)
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "foc_math")
         set(TEST_SOURCES src/test_foc_math.c ../src/foc/foc_loop.c ../src/foc/angle_cache.c)
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "pwm_ovf")
         set(TEST_SOURCES src/test_pwm_ovf.c)
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "can_loopback")
         set(TEST_SOURCES src/test_can_loopback.c)
+    elseif("${ZTEST_SUITE_FILTER}" STREQUAL "flash_rw")
+        # Requires Phase 2 flash driver (CONFIG_FLASH=y + flash-controller node).
+        set(TEST_SOURCES src/test_flash_rw.c)
+    elseif("${ZTEST_SUITE_FILTER}" STREQUAL "adc_sample")
+        # ADC Phase 1 (adc_read) + Phase 2 (adc_ytm32_dma_start) sampling tests.
+        set(TEST_SOURCES src/test_adc_sample.c)
+    elseif("${ZTEST_SUITE_FILTER}" STREQUAL "trigger_chain")
+        # Staged eTMR -> TMU -> ADC -> DMA hardware-trigger chain tests.
+        set(TEST_SOURCES src/test_trigger_chain.c)
     else()
         message(FATAL_ERROR "Unknown ZTEST_SUITE_FILTER: ${ZTEST_SUITE_FILTER}. "
-            "Valid values: as5047p gate_driver foc_math pwm_ovf can_loopback")
+            "Valid values: as5047p gate_driver shared_bus foc_math pwm_ovf can_loopback flash_rw adc_sample trigger_chain")
     endif()
 else()
     set(YTM32_TEST_EXPECTED_SUITE "all")
@@ -37,9 +48,12 @@ else()
         src/test_pwm_ovf.c
         src/test_as5047p.c
         src/test_6edl7141.c
+        src/test_shared_bus.c
         src/test_can_loopback.c
         ../src/foc/foc_loop.c
         ../src/foc/angle_cache.c
+        # src/test_flash_rw.c  # excluded from "all" until Phase 2 flash driver lands;
+        #                      # run in isolation via ZTEST_SUITE_FILTER=flash_rw
     )
 endif()
 

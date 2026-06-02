@@ -7,3 +7,9 @@ CONFIG_PINCTRL=y
 
 # FXOSC is absent on the Xiaomi CyberGear board; CMU resets the chip on fault.
 CONFIG_CLOCK_CONTROL_YTM32_CMU=n
+
+# Zephyr owns the Cortex-M MPU (migrated off vendor SystemInit/EfmInitMpu);
+# static regions in soc arm_mpu_regions.c keep flash read-only. See
+# BRINGUP_RESOURCE_OWNERSHIP.md C-MPU-EFMINIT-01.
+# (CONFIG_MPU_STACK_GUARD can be added later for stack-overflow detection.)
+CONFIG_ARM_MPU=y
