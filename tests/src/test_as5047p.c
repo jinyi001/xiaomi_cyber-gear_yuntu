@@ -14,6 +14,8 @@
 #include <zephyr/kernel.h>
 #include <zephyr/drivers/sensor.h>
 
+#include "foc/angle_cache.h"
+
 #define ENC_NODE DT_ALIAS(encoder0)
 
 static const struct device *enc_dev(void)
@@ -62,7 +64,8 @@ ZTEST(as5047p, test_angle_in_valid_range)
 
 	struct sensor_value val;
 
-	sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &val);
+	ret = sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &val);
+	zassert_equal(ret, 0, "channel_get failed after successful fetch: %d", ret);
 
 	/* val1 = integer degrees, val2 = micro-degree fraction */
 	zassert_true(val.val1 >= 0 && val.val1 < 360,
@@ -84,14 +87,16 @@ ZTEST(as5047p, test_static_angle_stable)
 	struct sensor_value first;
 
 	zassert_equal(sensor_sample_fetch(dev), 0, "initial fetch failed");
-	sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &first);
+	zassert_equal(sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &first), 0,
+		      "initial channel_get failed");
 
 	for (int i = 0; i < 10; i++) {
 		struct sensor_value cur;
 
 		zassert_equal(sensor_sample_fetch(dev), 0,
 			      "fetch %d failed (SPI error?)", i);
-		sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &cur);
+		zassert_equal(sensor_channel_get(dev, SENSOR_CHAN_ROTATION, &cur), 0,
+			      "channel_get %d failed after successful fetch", i);
 
 		/* Compare integer-degree portion; wrap-around at 359→0 tolerated */
 		int diff = cur.val1 - first.val1;
@@ -118,18 +123,18 @@ ZTEST(as5047p, test_angle_cache_updates)
 	zassert_equal(sensor_sample_fetch(dev), 0,
 		      "sensor_sample_fetch failed — SPI issue, cache test meaningless");
 
-	/* Access the angle_cache via its public API */
-	extern void angle_cache_start(const struct device *enc);
-	extern float angle_cache_get_mech_deg(void);
-
-	/* angle_cache may already be running from a prior test; that's OK */
-	angle_cache_start(dev);
-
-	/* Wait up to 5 × READ_INTERVAL (500 µs each) for the thread to update */
-	k_usleep(3000);
+	/* Initialise the ISR/DMA angle cache and verify it is primed from hardware. */
+	angle_cache_init(dev, 4U);
 
 	float deg = angle_cache_get_mech_deg();
 
 	zassert_true(deg >= 0.0f && deg < 360.0f,
-		     "angle_cache returned %f (expected [0, 360))", (double)deg);
+		     "angle_cache init returned %f (expected [0, 360))", (double)deg);
+
+	angle_cache_trigger_read_isr();
+	k_usleep(3000);
+	deg = angle_cache_get_mech_deg();
+
+	zassert_true(deg >= 0.0f && deg < 360.0f,
+		     "angle_cache async update returned %f (expected [0, 360))", (double)deg);
 }

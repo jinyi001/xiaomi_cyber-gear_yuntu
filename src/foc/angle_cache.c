@@ -5,69 +5,95 @@
 
 #include "angle_cache.h"
 
-#include <zephyr/kernel.h>
 #include <zephyr/drivers/sensor.h>
-#include <zephyr/sys/atomic.h>
+#include <zephyr/drivers/sensor/ams_as5047p.h>
+#include <zephyr/irq.h>
 
-#define STACK_SIZE 1024
-#define PRIORITY   5
-/* Read interval: 500 µs → up to 2 kHz angle update rate.
- * FOC ISR at 20 kHz will see angle data that is at most ~500 µs stale,
- * which is acceptable for open-loop operation. */
-#define READ_INTERVAL_US 500
+#include "arm_math.h"  /* arm_sin_cos_f32 */
 
-static atomic_t g_mech_deg_bits = ATOMIC_INIT(0);
-static atomic_t g_started = ATOMIC_INIT(0);
 static const struct device *g_enc;
+static uint8_t g_pole_pairs;
 
-static void angle_reader_thread(void *p1, void *p2, void *p3)
+/*
+ * Pre-computed sin/cos of the electrical angle, updated in the SPI DMA
+ * completion ISR (lower priority than the FOC OVF ISR).
+ *
+ * Write is protected with irq_lock() so the FOC ISR (higher priority) can
+ * never observe a partially-updated pair.  The reader (FOC ISR) needs no
+ * lock: irq_lock in the writer guarantees either the full old or full new
+ * values are visible.
+ */
+static volatile float g_sin_e;
+static volatile float g_cos_e;
+
+/* Compute electrical angle, normalise to [0, 360), then store sin/cos. */
+static void compute_and_store(float mech_deg)
 {
-	ARG_UNUSED(p1);
-	ARG_UNUSED(p2);
-	ARG_UNUSED(p3);
+	float elec_deg = mech_deg * (float)g_pole_pairs;
 
-	struct sensor_value val;
-
-	while (true) {
-		if (sensor_sample_fetch(g_enc) == 0 &&
-		    sensor_channel_get(g_enc, SENSOR_CHAN_ROTATION, &val) == 0) {
-			/* AS5047P returns integer degrees in val1,
-			 * micro-degree fraction in val2 */
-			float deg = (float)val.val1 +
-				    (float)val.val2 / 1000000.0f;
-
-			/* Store float bits atomically (word write is atomic on M33) */
-			uint32_t bits;
-			__builtin_memcpy(&bits, &deg, sizeof(bits));
-			atomic_set(&g_mech_deg_bits, (atomic_val_t)bits);
-		}
-
-		k_usleep(READ_INTERVAL_US);
+	/* Repeated subtraction: runs at most (pole_pairs − 1) times, avoids
+	 * the 14-cycle FDIV that fmodf or the manual cast-divide would use. */
+	while (elec_deg >= 360.0f) {
+		elec_deg -= 360.0f;
 	}
+
+	float s, c;
+
+	arm_sin_cos_f32(elec_deg, &s, &c);
+
+	/* Brief IRQ-lock: two float stores, ~50 ns at 80 MHz. */
+	unsigned int key = irq_lock();
+	g_sin_e = s;
+	g_cos_e = c;
+	irq_unlock(key);
 }
 
-K_THREAD_STACK_DEFINE(angle_reader_stack, STACK_SIZE);
-static struct k_thread angle_reader_tid;
-
-void angle_cache_start(const struct device *enc)
+/* Fired from the SPI DMA completion ISR each time a new angle arrives. */
+static void on_angle_ready(float mech_deg, void *user_data)
 {
-	if (atomic_cas(&g_started, 0, 1) == false) {
-		return;
-	}
+	ARG_UNUSED(user_data);
+	compute_and_store(mech_deg);
+}
 
+void angle_cache_init(const struct device *enc, uint8_t pole_pairs)
+{
 	g_enc = enc;
-	k_thread_create(&angle_reader_tid, angle_reader_stack,
-			K_THREAD_STACK_SIZEOF(angle_reader_stack),
-			angle_reader_thread, NULL, NULL, NULL,
-			PRIORITY, 0, K_NO_WAIT);
-	k_thread_name_set(&angle_reader_tid, "angle_reader");
+	g_pole_pairs = pole_pairs;
+
+	as5047p_set_angle_ready_cb(enc, on_angle_ready, NULL);
+
+	/*
+	 * Blocking read: primes async_angle_raw in the driver so the first
+	 * angle_cache_get_mech_deg() / angle_cache_get_sincos() return valid
+	 * data before any async reads have completed.
+	 */
+	sensor_sample_fetch(enc);
+	compute_and_store(as5047p_mech_deg_isr(enc));
+}
+
+void angle_cache_trigger_read_isr(void)
+{
+	if (g_enc != NULL) {
+		/*
+		 * Ignore -EBUSY: if the previous read is still in-flight (should
+		 * not happen at 20 kHz with a ~5 µs SPI sequence) the stale value
+		 * is used for one more cycle, which is acceptable.
+		 */
+		(void)as5047p_read_angle_async(g_enc);
+	}
 }
 
 float angle_cache_get_mech_deg(void)
 {
-	atomic_val_t bits = atomic_get(&g_mech_deg_bits);
-	float deg;
+	if (g_enc == NULL) {
+		return 0.0f;
+	}
 
-	__builtin_memcpy(&deg, &bits, sizeof(deg));
-	return deg;
+	return as5047p_mech_deg_isr(g_enc);
+}
+
+void angle_cache_get_sincos(float *sin_e, float *cos_e)
+{
+	*sin_e = g_sin_e;
+	*cos_e = g_cos_e;
 }

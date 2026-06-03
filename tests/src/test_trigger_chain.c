@@ -210,9 +210,9 @@ ZTEST(trigger_chain, test_stage3_adc_dma_sw)
 	adc_ytm32_dma_stop(adc_dev());
 
 	zassert_equal(ret, 0,
-		      "no DMA batch in 100 ms — stage1+2 pass means the trigger "
-		      "reaches the TMU, so suspect ADC hardware-trigger accept, "
-		      "FIFO/watermark, or the DMA request/channel");
+		      "no SW-trigger DMA batch in 100 ms — isolate ADC conversion, "
+		      "FIFO watermark, DMA request source/channel, or DMA callback/reload; "
+		      "this stage does not exercise eTMR/TMU hardware triggering");
 	zassert_equal(g_dma_ch_count, DMA_CH_COUNT,
 		      "callback reported %u channels (expected %u)",
 		      g_dma_ch_count, DMA_CH_COUNT);

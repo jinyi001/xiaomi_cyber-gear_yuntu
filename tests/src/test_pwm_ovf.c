@@ -24,19 +24,45 @@ static K_SEM_DEFINE(g_update_sem, 0, 1);
 static volatile uint32_t g_cb_count;
 static uint32_t g_t_start_cycles;
 static uint32_t g_t_end_cycles;
+static uint32_t g_prev_cycles;
+static uint32_t g_min_period_us;
+static uint32_t g_max_period_us;
+static uint32_t g_period_cycles[SAMPLE_COUNT];
+static volatile bool g_fire_once_done;
+static volatile bool g_update_once_done;
 
 /* ── callbacks ────────────────────────────────────────────────────────── */
+
+static void fire_once_cb(void *user_data)
+{
+	ARG_UNUSED(user_data);
+
+	if (g_fire_once_done) {
+		return;
+	}
+	g_fire_once_done = true;
+	g_cb_count++;
+	k_sem_give(&g_ovf_sem);
+}
 
 static void counting_cb(void *user_data)
 {
 	ARG_UNUSED(user_data);
 
 	uint32_t n = ++g_cb_count;
+	uint32_t now = k_cycle_get_32();
 
 	if (n == 1U) {
-		g_t_start_cycles = k_cycle_get_32();
-	} else if (n == SAMPLE_COUNT + 1U) {
-		g_t_end_cycles = k_cycle_get_32();
+		g_t_start_cycles = now;
+		g_prev_cycles = now;
+	} else {
+		if (n <= SAMPLE_COUNT + 1U) {
+			g_period_cycles[n - 2U] = now - g_prev_cycles;
+		}
+		g_prev_cycles = now;
+		if (n == SAMPLE_COUNT + 1U) {
+			g_t_end_cycles = now;
+		}
 	}
 
 	k_sem_give(&g_ovf_sem);
@@ -46,10 +72,13 @@ static void update_once_cb(void *user_data)
 {
 	const struct device *dev = user_data;
 
+	if (g_update_once_done) {
+		return;
+	}
+	g_update_once_done = true;
+
 	/* Write 50% duty on all three phases */
 	pwm_ytm32_update_3phase_isr(dev, 0x4000U, 0x4000U, 0x4000U);
-	/* Self-deregister to run only once */
-	pwm_ytm32_register_ovf_cb(dev, NULL, NULL);
 	k_sem_give(&g_update_sem);
 }
 
@@ -76,7 +105,8 @@ ZTEST(pwm_ovf, test_callback_fires)
 
 	k_sem_reset(&g_ovf_sem);
 	g_cb_count = 0;
-	pwm_ytm32_register_ovf_cb(dev, counting_cb, NULL);
+	g_fire_once_done = false;
+	pwm_ytm32_register_ovf_cb(dev, fire_once_cb, NULL);
 
 	int ret = k_sem_take(&g_ovf_sem, K_USEC(200));
 
@@ -93,6 +123,8 @@ ZTEST(pwm_ovf, test_carrier_frequency)
 
 	k_sem_reset(&g_ovf_sem);
 	g_cb_count = 0;
+	g_min_period_us = UINT32_MAX;
+	g_max_period_us = 0U;
 
 	pwm_ytm32_register_ovf_cb(dev, counting_cb, NULL);
 
@@ -108,22 +140,43 @@ ZTEST(pwm_ovf, test_carrier_frequency)
 	uint32_t elapsed_us = (uint32_t)k_cyc_to_us_near32(elapsed_cycles);
 	uint32_t period_us = elapsed_us / SAMPLE_COUNT;
 
+	g_min_period_us = UINT32_MAX;
+	g_max_period_us = 0U;
+	for (uint32_t i = 0; i < SAMPLE_COUNT; i++) {
+		uint32_t sample_us = (uint32_t)k_cyc_to_us_near32(g_period_cycles[i]);
+
+		if (sample_us < g_min_period_us) {
+			g_min_period_us = sample_us;
+		}
+		if (sample_us > g_max_period_us) {
+			g_max_period_us = sample_us;
+		}
+	}
+
 	zassert_true(period_us >= PERIOD_US_MIN && period_us <= PERIOD_US_MAX,
-		     "period=%uµs outside [%u, %u]",
-		     period_us, PERIOD_US_MIN, PERIOD_US_MAX);
+		     "average period=%uµs outside [%u, %u] (min=%u max=%u) — "
+		     "isolate eTMR clock/prescaler/period programming",
+		     period_us, PERIOD_US_MIN, PERIOD_US_MAX,
+		     g_min_period_us, g_max_period_us);
+	zassert_true(g_min_period_us >= PERIOD_US_MIN && g_max_period_us <= PERIOD_US_MAX,
+		     "period jitter outside bounds: min=%uµs max=%uµs expected [%u,%u] — "
+		     "isolate OVF IRQ latency/flag-clear/retrigger path",
+		     g_min_period_us, g_max_period_us, PERIOD_US_MIN, PERIOD_US_MAX);
 }
 
 /* Verify calling update_3phase_isr from OVF callback doesn't crash. */
-ZTEST(pwm_ovf, test_3phase_update_from_isr)
+ZTEST(pwm_ovf, test_z_3phase_update_from_isr)
 {
 	const struct device *dev = DEVICE_DT_GET(PWM_NODE);
 
 	zassume_true(device_is_ready(dev), "motor-pwm not ready");
 
 	k_sem_reset(&g_update_sem);
+	g_update_once_done = false;
 	pwm_ytm32_register_ovf_cb(dev, update_once_cb, (void *)dev);
 
 	int ret = k_sem_take(&g_update_sem, K_USEC(500));
 
+	pwm_ytm32_register_ovf_cb(dev, NULL, NULL);
 	zassert_equal(ret, 0, "update_3phase ISR callback timeout");
 }

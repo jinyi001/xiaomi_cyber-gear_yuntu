@@ -77,6 +77,13 @@ ZTEST(gate_driver, test_no_critical_fault_after_init)
 
 	zassume_true(device_is_ready(dev), "6EDL7141 not ready");
 
+	int ret = edl7141_fault_get(dev, &status);
+
+	zassert_equal(ret, 0,
+		      "FAULT_ST read failed: %d — isolate SPI transaction/register path", ret);
+	zassert_true(status != 0xFFFFU,
+		     "FAULT_ST=0xffff — open bus/no chip response on 6EDL7141 SPI path");
+
 	g_fault_flags = 0;
 	edl7141_fault_cb_register(dev, fault_cb, NULL);
 
@@ -106,10 +113,14 @@ ZTEST(gate_driver, test_fault_gpio_readable)
 
 	zassume_true(device_is_ready(dev), "6EDL7141 not ready");
 
-	/*
-	 * edl7141_update() reads the fault pin internally.
-	 * If it doesn't crash, the GPIO path is functional.
-	 */
+	/* edl7141_update() reads nFAULT and FAULT_ST internally. */
 	edl7141_update(dev);
-	/* No explicit assertion — absence of crash is the pass condition */
+	uint16_t fault_st = 0;
+	int ret = edl7141_fault_get(dev, &fault_st);
+
+	zassert_equal(ret, 0,
+		      "FAULT_ST read after fault-GPIO polling failed: %d — isolate "
+		      "nFAULT GPIO/SPI status path", ret);
+	zassert_true(fault_st != 0xFFFFU,
+		     "FAULT_ST=0xffff after update — SPI bus open/no 6EDL7141 response");
 }

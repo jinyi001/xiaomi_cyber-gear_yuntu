@@ -62,6 +62,11 @@
 /* Enable DMA controller; SPI3 picks up ch6/ch7 from the dtsi defaults. */
 &dma0 {
 	status = "okay";
+	interrupts = < 0 2>, < 1 2>, < 2 2>, < 3 2>,
+	             < 4 2>, < 5 2>, < 6 2>, < 7 2>,
+	             < 8 0>, < 9 2>, <10 2>, <11 2>,
+	             <12 2>, <13 2>, <14 2>, <15 2>,
+	             <16 2>;
 };
 
 /* ADC0 DMA + hardware-trigger resources for this board (eTMR→TMU→ADC chain).
@@ -72,6 +77,7 @@
  * (bus-clock sync =1 can drop the edge). See RM §29.4.3.4.
  */
 &adc0 {
+	status = "okay";
 	dmas = <&dma0 8 42>;
 	dma-names = "rx";
 	ytmicro,hw-trigger-source = <YTM32_TMU_SRC_ETMR0_INIT_TRIG>;
@@ -155,6 +161,7 @@
 	/* Dead-time handled by 6EDL7141 hardware; set to 0 here */
 	ytmicro,deadtime-ns = <0>;
 	ytmicro,pwm-frequency-hz = <20000>;
+	interrupts = <99 0>, <100 0>, <101 0>, <102 0>, <103 0>, <104 1>;
 	/* Emit INIT-match output trigger to drive the eTMR0_INIT_TRIG TMU source
 	 * for ADC phase-current sampling on MD1.
 	 */

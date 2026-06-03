@@ -136,6 +136,8 @@ static struct k_thread enc_thread;
 
 static volatile int      enc_err;        /* first errno seen by encoder thread */
 static volatile int      enc_bad_angle;  /* count of out-of-range angles */
+static volatile int      enc_fail_iter;  /* iteration that first failed */
+static volatile int      enc_last_angle;
 static volatile uint32_t enc_count;      /* successful encoder reads */
 
 static void enc_thread_fn(void *a, void *b, void *c)
@@ -150,10 +152,14 @@ static void enc_thread_fn(void *a, void *b, void *c)
 
 		if (ret < 0) {
 			enc_err = ret;
+			enc_fail_iter = i;
 			return;
 		}
+		enc_last_angle = deg;
 		if (deg < 0 || deg >= 360) {
 			enc_bad_angle++;
+			enc_fail_iter = i;
+			return;
 		}
 		enc_count++;
 	}
@@ -167,13 +173,22 @@ static void enc_thread_fn(void *a, void *b, void *c)
 ZTEST(shared_bus, test_concurrent_access)
 {
 	uint16_t id_ref = 0;
+	uint16_t gd_last_id = 0;
 	int gd_err = 0;
+	int gd_fail_iter = -1;
 
 	enc_err = 0;
 	enc_bad_angle = 0;
+	enc_fail_iter = -1;
+	enc_last_angle = -1;
 	enc_count = 0;
 
-	(void)read_gd_id(&id_ref);   /* reference value for the gate driver */
+	int ret = read_gd_id(&id_ref);   /* reference value for the gate driver */
+
+	zassert_equal(ret, 0,
+		      "initial gate-driver reference read failed before contention: %d", ret);
+	zassert_true(gd_id_valid(id_ref),
+		     "initial DEVICE_ID=0x%04x invalid before contention", id_ref);
 
 	k_thread_create(&enc_thread, enc_thread_stack, ENC_THREAD_STACK,
 			enc_thread_fn, NULL, NULL, NULL,
@@ -185,11 +200,14 @@ ZTEST(shared_bus, test_concurrent_access)
 
 		if (ret < 0) {
 			gd_err = ret;
+			gd_fail_iter = i;
 			break;
 		}
+		gd_last_id = id;
 		/* DEVICE_ID must stay valid and constant under contention */
-		if (!gd_id_valid(id) || (gd_id_valid(id_ref) && id != id_ref)) {
+		if (!gd_id_valid(id) || id != id_ref) {
 			gd_err = -EIO;
+			gd_fail_iter = i;
 			break;
 		}
 	}
@@ -197,10 +215,15 @@ ZTEST(shared_bus, test_concurrent_access)
 	zassert_equal(k_thread_join(&enc_thread, K_SECONDS(5)), 0,
 		      "encoder thread did not finish");
 	zassert_equal(gd_err, 0,
-		      "gate-driver read corrupted under contention: %d", gd_err);
+		      "gate-driver read corrupted under contention: err=%d iter=%d "
+		      "last_id=0x%04x ref=0x%04x — isolate SPI mutex/reconfigure/CS path",
+		      gd_err, gd_fail_iter, gd_last_id, id_ref);
 	zassert_equal(enc_err, 0,
-		      "encoder read failed under contention: %d", enc_err);
+		      "encoder read failed under contention: err=%d iter=%d last_angle=%d — "
+		      "isolate SPI mutex/reconfigure/AS5047P transaction path",
+		      enc_err, enc_fail_iter, enc_last_angle);
 	zassert_equal(enc_bad_angle, 0,
-		      "%d encoder angles out of range under contention", enc_bad_angle);
+		      "%d encoder angles out of range under contention: iter=%d last_angle=%d",
+		      enc_bad_angle, enc_fail_iter, enc_last_angle);
 	zassert_true(enc_count > 0, "encoder thread made no progress");
 }
