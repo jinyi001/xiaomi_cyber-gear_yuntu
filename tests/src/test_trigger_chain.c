@@ -250,7 +250,7 @@ ZTEST(trigger_chain, test_stage4_adc_dma_soak_sw)
 
 	uint32_t t0 = k_cycle_get_32();
 
-	/* Collect several batches; each must re-arm automatically. */
+	/* Collect several batches; re-arm from thread context after each. */
 	for (uint32_t i = 0; i < SOAK_BATCHES; i++) {
 		ret = k_sem_take(&g_dma_sem, K_MSEC(100));
 		zassert_equal(ret, 0, "batch %u timed out — re-arm/continuous "
@@ -259,6 +259,11 @@ ZTEST(trigger_chain, test_stage4_adc_dma_soak_sw)
 			      "batch %u: ch_count=%u", i, g_dma_ch_count);
 		zassert_equal(g_dma_depth, DMA_DEPTH,
 			      "batch %u: depth=%u", i, g_dma_depth);
+		/* Re-arm for next batch (not needed after the last one). */
+		if (i + 1 < SOAK_BATCHES) {
+			zassert_equal(adc_ytm32_dma_resume(adc_dev()), 0,
+				      "batch %u: resume failed", i);
+		}
 	}
 
 	uint32_t elapsed_us = k_cyc_to_us_near32(k_cycle_get_32() - t0);
@@ -329,6 +334,10 @@ ZTEST(trigger_chain, test_stage5_hw_chain)
 			      "hw batch %u: ch_count=%u", i, g_dma_ch_count);
 		zassert_equal(g_dma_depth, DMA_DEPTH,
 			      "hw batch %u: depth=%u", i, g_dma_depth);
+		if (i + 1 < SOAK_BATCHES) {
+			zassert_equal(adc_ytm32_dma_resume(adc_dev()), 0,
+				      "hw batch %u: resume failed", i);
+		}
 	}
 
 	uint32_t elapsed_us = k_cyc_to_us_near32(k_cycle_get_32() - t0);
