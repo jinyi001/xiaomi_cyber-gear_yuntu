@@ -11,9 +11,10 @@
 #include "../../src/foc/foc_loop.h"
 #include "../../src/foc/svpwm.h"
 
-#define VBUS    24.0f
-#define VQ      12.0f          /* Vq = Vbus/2, well within linear range */
-#define INV_VBUS (1.0f / VBUS)
+#define VBUS         24.0f
+#define VQ           12.0f     /* Vq = Vbus/2, well within linear range */
+#define INV_VBUS     (1.0f / VBUS)
+#define FOC_POLE_PAIRS 4U      /* test fixture: 4-pole-pair motor */
 #define EPS     1e-4f          /* float tolerance */
 
 static inline bool near(float a, float b)
@@ -129,6 +130,36 @@ ZTEST(foc_math, test_svpwm_overmodulation_clamped)
 }
 
 /* ── FOC loop duty calculation ─────────────────────────────────────────── */
+
+/*
+ * Test helper — previously a public FOC API, now inlined into foc_loop.c.
+ * Replicates: elec_angle → inv-Park(Vd=0,Vq) → SVPWM → Q15 duties.
+ */
+static void foc_compute_duty_q15(float mech_deg, float vq, float inv_vbus,
+				  uint16_t *da, uint16_t *db, uint16_t *dc)
+{
+	float elec_deg = mech_deg * (float)FOC_POLE_PAIRS;
+
+	while (elec_deg >= 360.0f) {
+		elec_deg -= 360.0f;
+	}
+
+	float sin_e, cos_e;
+
+	arm_sin_cos_f32(elec_deg, &sin_e, &cos_e);
+
+	float Valpha, Vbeta;
+
+	arm_inv_park_f32(0.0f, vq, &Valpha, &Vbeta, sin_e, cos_e);
+
+	float da_f, db_f, dc_f;
+
+	svpwm(Valpha, Vbeta, inv_vbus, &da_f, &db_f, &dc_f);
+
+	*da = (uint16_t)(da_f * (float)FOC_DUTY_MAX);
+	*db = (uint16_t)(db_f * (float)FOC_DUTY_MAX);
+	*dc = (uint16_t)(dc_f * (float)FOC_DUTY_MAX);
+}
 
 ZTEST(foc_math, test_foc_compute_zero_vq_mid_duty)
 {

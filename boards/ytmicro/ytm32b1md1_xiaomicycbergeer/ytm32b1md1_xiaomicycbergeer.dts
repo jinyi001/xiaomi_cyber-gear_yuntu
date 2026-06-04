@@ -17,6 +17,15 @@
 		zephyr,flash = &flash0;
 	};
 
+	/* CGU: board uses a 16 MHz crystal (X2, schematic Netlist_Schematic3).
+	 * RM §12.1: FXOSC range 4–40 MHz; fast-bus-divider=1 → core = 16 MHz.
+	 * FIRC (96 MHz) serves SPI3/DMA/TMU independently.
+	 */
+	cgu {
+		fxosc-frequency = <16000000>;
+		core-clock = <16000000>;
+	};
+
 	aliases {
 		gate-driver0 = &gate_driver0;
 		encoder0 = &encoder0;
@@ -33,8 +42,9 @@
 		};
 	};
 
-	/* TODO: verify pin assignment against board schematic before powering
-	 * motor.  PTB12-PTB17 are one possible eTMR0 CH0-CH5 mapping. */
+	/* Pin assignment verified against Netlist_Schematic3_2026-06-03:
+	 * PTB12(CH0)→INLC, PTB13(CH1)→INHC, PTB14(CH2)→INLB,
+	 * PTB15(CH3)→INHB, PTB16(CH4)→INLA, PTB17(CH5)→INHA. */
 	etmr0_default: etmr0_default {
 		group1 {
 			pinmux = <YTM32_PTB12_eTMR0_CH0>,
@@ -71,8 +81,11 @@
 
 /* ADC0 DMA + hardware-trigger resources for this board (eTMR→TMU→ADC chain).
  * DMA ch8, DMA_REQ_ADC0=42 (ch0~ch7 reserved for SPI0~SPI3).
- * TMU trigger: eTMR0 INIT-match (slot 22); EXT_TRIG(23) does not deliver
- * the eTMR trigger on MD1 even though ME0 factory code uses it.
+ * TMU trigger: eTMR0 INIT_TRIG (slot 22), enabled by ytmicro,adc-sync-trigger
+ * on etmr0 (sets OTRIG.INITTEN).  Fires at each PWM period (counter INIT match),
+ * giving center-of-period current sampling for center-aligned PWM.
+ * MD1 hardware: INIT_TRIG path works; EXT_TRIG (slot 23) does not deliver
+ * the trigger reliably on MD1. See test_trigger_chain.c stage5 comments.
  * CIM trigger select=2: TMU output synchronised by ADC functional clock
  * (bus-clock sync =1 can drop the edge). See RM §29.4.3.4.
  */
@@ -154,16 +167,20 @@
 	status = "okay";
 	pinctrl-0 = <&etmr0_default>;
 	pinctrl-names = "default";
-	/* prescaler 0 → divide by 1; FIRC 48 MHz → 48 MHz timer clock */
+	/* prescaler 0 → divide by 1; FXOSC 16 MHz → 16 MHz timer clock */
 	ytmicro,prescaler = <0>;
 	/* Complementary pairs: CH0/CH1, CH2/CH3, CH4/CH5 */
 	ytmicro,complementary-channels-mask = <0x15>;
 	/* Dead-time handled by 6EDL7141 hardware; set to 0 here */
 	ytmicro,deadtime-ns = <0>;
 	ytmicro,pwm-frequency-hz = <20000>;
-	interrupts = <99 0>, <100 0>, <101 0>, <102 0>, <103 0>, <104 1>;
-	/* Emit INIT-match output trigger to drive the eTMR0_INIT_TRIG TMU source
-	 * for ADC phase-current sampling on MD1.
+	/* OVF at Zephyr prio 2 (NVIC register 0x60): below SysTick (prio 1 / 0x20),
+	 * so SysTick cannot preempt the OVF ISR and corrupt the sem_give path.
+	 * prio 0 and 1 sit at or above SysTick and risk mid-ISR preemption. */
+	interrupts = <99 0>, <100 0>, <101 0>, <102 0>, <103 0>, <104 2>;
+	/* Enable INIT-match output trigger (OTRIG.INITTEN=1).
+	 * Fires eTMR0_INIT_TRIG (TMU slot 22) → ADC0_EXT_TRIG at each PWM period.
+	 * MD1 hardware: INIT_TRIG path works; EXT_TRIG (slot 23, MIDTEN) does not.
 	 */
 	ytmicro,adc-sync-trigger;
 };

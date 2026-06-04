@@ -22,12 +22,12 @@ static K_SEM_DEFINE(g_ovf_sem, 0, SAMPLE_COUNT + 2U);
 static K_SEM_DEFINE(g_update_sem, 0, 1);
 
 static volatile uint32_t g_cb_count;
-static uint32_t g_t_start_cycles;
-static uint32_t g_t_end_cycles;
-static uint32_t g_prev_cycles;
+static volatile uint32_t g_t_start_cycles;
+static volatile uint32_t g_t_end_cycles;
+static volatile uint32_t g_prev_cycles;
 static uint32_t g_min_period_us;
 static uint32_t g_max_period_us;
-static uint32_t g_period_cycles[SAMPLE_COUNT];
+static volatile uint32_t g_period_cycles[SAMPLE_COUNT];
 static volatile bool g_fire_once_done;
 static volatile bool g_update_once_done;
 
@@ -49,23 +49,26 @@ static void counting_cb(void *user_data)
 {
 	ARG_UNUSED(user_data);
 
-	uint32_t n = ++g_cb_count;
+	uint32_t n = g_cb_count;
+
+	if (n >= SAMPLE_COUNT + 1U) {
+		return;
+	}
+
 	uint32_t now = k_cycle_get_32();
 
+	n++;
 	if (n == 1U) {
 		g_t_start_cycles = now;
 		g_prev_cycles = now;
 	} else {
-		if (n <= SAMPLE_COUNT + 1U) {
-			g_period_cycles[n - 2U] = now - g_prev_cycles;
-		}
+		g_period_cycles[n - 2U] = now - g_prev_cycles;
 		g_prev_cycles = now;
 		if (n == SAMPLE_COUNT + 1U) {
 			g_t_end_cycles = now;
 		}
 	}
-
-	k_sem_give(&g_ovf_sem);
+	g_cb_count = n;
 }
 
 static void update_once_cb(void *user_data)
@@ -128,13 +131,15 @@ ZTEST(pwm_ovf, test_carrier_frequency)
 
 	pwm_ytm32_register_ovf_cb(dev, counting_cb, NULL);
 
-	for (uint32_t i = 0; i <= SAMPLE_COUNT; i++) {
-		int ret = k_sem_take(&g_ovf_sem, K_USEC(500));
-
-		zassert_equal(ret, 0, "timeout at callback %u", i);
+	for (uint32_t i = 0; i < 1000000U && g_cb_count <= SAMPLE_COUNT; i++) {
+		__asm__ volatile("nop");
 	}
 
 	pwm_ytm32_register_ovf_cb(dev, NULL, NULL);
+
+	zassert_true(g_cb_count > SAMPLE_COUNT,
+		     "timeout waiting for %u callbacks, got %u",
+		     SAMPLE_COUNT + 1U, g_cb_count);
 
 	uint32_t elapsed_cycles = g_t_end_cycles - g_t_start_cycles;
 	uint32_t elapsed_us = (uint32_t)k_cyc_to_us_near32(elapsed_cycles);
