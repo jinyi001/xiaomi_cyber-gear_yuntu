@@ -6,12 +6,12 @@
  *
  * Each stage isolates one layer so a failure pinpoints the broken piece:
  *
- *   stage1_pwm           eTMR0 runs and emits its INIT-match output trigger
- *                        (OVF ISR fires + OTRIG.INITTEN set by the PWM driver).
+ *   stage1_pwm           eTMR0 runs and emits the board-selected ADC trigger
+ *                        (OVF ISR fires + trigger enable bit is set).
  *                        Fail here -> PWM / trigger-source side.
  *
- *   stage2_tmu_route     TMU routes eTMR0_INIT_TRIG -> ADC0_EXT_TRIG and the
- *                        route register reads back correctly.
+ *   stage2_tmu_route     TMU routes the ADC node's configured eTMR source to
+ *                        ADC0_EXT_TRIG and the route register reads back correctly.
  *                        Fail here (stage1 ok) -> TMU device / clock / routing.
  *
  *   stage3_adc_dma_sw    ADC -> DMA datapath (software/continuous trigger):
@@ -23,17 +23,17 @@
  *
  * NOTE: stage3/4 use ADC_YTM32_DMA_TRIGGER_SOFTWARE (free-running continuous).
  * Stage5 verifies the PWM-synchronised hardware-trigger path
- * (ADC_YTM32_DMA_TRIGGER_HARDWARE, eTMR->TMU->ADC).  MD1 hardware testing
- * shows the working path is INIT_TRIG(22) + OTRIG.INITTEN + a widened
- * trigger pulse + CIM ADC0_TRIG_SEL=2.  The ME0 factory Adc_Demo uses
- * EXT_TRIG(23)+MIDTEN, but that line does not deliver the eTMR trigger on MD1.
+ * (ADC_YTM32_DMA_TRIGGER_HARDWARE, eTMR->TMU->ADC).  The board selects the
+ * eTMR trigger source in DTS (INIT_TRIG via ytmicro,adc-sync-trigger or
+ * EXT_TRIG via ytmicro,adc-mid-trig-channel); ADC_HW_TRIG_SRC must match it.
  * PTU is NOT required (RM 29.4.3.4).
  *
  * Hardware notes:
  *   - adc0 inputs are not driven by a calibrated source, so data is only checked
  *     to be within the resolution range, never for absolute accuracy.
- *   - The board enables eTMR0 with `ytmicro,adc-sync-trigger`, so the PWM driver
- *     programs OTRIG.INITTEN itself; these tests do NOT poke that register.
+ *   - The board enables eTMR0 with either `ytmicro,adc-sync-trigger` or
+ *     `ytmicro,adc-mid-trig-channel`, so the PWM driver programs the trigger
+ *     source itself; these tests only verify the resulting register state.
  */
 
 #include <errno.h>
@@ -47,16 +47,17 @@
 #include <zephyr/drivers/pwm/pwm_ytm32_etmr.h>
 #include <zephyr/drivers/misc/ytm32_tmu.h>
 #include <zephyr/dt-bindings/tmu/ytm32b1md1-tmu.h>
-#include <zephyr/sys/sys_io.h>
 #include <zephyr/sys/util.h>
+#include <YTM32B1MD1.h>
 
 #define PWM_NODE DT_ALIAS(motor_pwm)
 #define ADC_NODE DT_NODELABEL(adc0)
 #define TMU_NODE DT_NODELABEL(tmu0)
 
-#define ETMR0_BASE         DT_REG_ADDR(PWM_NODE)
-#define ETMR_OTRIG_OFF     0x18U
-#define ETMR_OTRIG_INITTEN BIT(0)
+#define ETMR0_REG ((eTMR_Type *)DT_REG_ADDR(PWM_NODE))
+
+#define LATENCY_DEPTH      1U   /* depth=1: one trigger → one DMA interrupt */
+#define LATENCY_SAMPLES    8U
 
 #define ADC_RES_12BIT 12U
 #define ADC_MAX_CODE(res) ((1U << (res)) - 1U)
@@ -76,6 +77,18 @@ static volatile uint8_t  g_dma_ch_count;
 static volatile uint16_t g_dma_depth;
 static volatile uint32_t g_dma_cb_count;
 static uint16_t g_dma_buf[DMA_CH_COUNT * DMA_DEPTH];
+
+/* stage6: latency measurement */
+static uint16_t          g_latency_buf[DMA_CH_COUNT * LATENCY_DEPTH];
+static volatile uint32_t g_dma_cnt;    /* eTMR CNT read at DMA ISR entry */
+static volatile uint32_t g_cal_t0;     /* CPU cycle at first OVF */
+static volatile uint32_t g_cal_t1;     /* CPU cycle at second OVF */
+static volatile uint8_t  g_cal_count;  /* counts OVF firings during calibration */
+static volatile bool     g_irq_lock_active;
+static volatile bool     g_zli_during_lock;
+static volatile bool     g_notify_during_lock;
+static volatile uint32_t g_zli_lock_count;
+static volatile uint32_t g_notify_lock_count;
 
 static void dma_cb(const struct device *dev, uint16_t *buf,
 		   uint8_t ch_count, uint16_t depth, void *user_data)
@@ -103,11 +116,30 @@ static int setup_channel(uint8_t ch)
 	return adc_channel_setup(adc_dev(), &cfg);
 }
 
+/* TMU source that adc0 is configured to use (drives stage2 route check). */
+#define ADC_HW_TRIG_SRC DT_PROP(ADC_NODE, ytmicro_hw_trigger_source)
+
+#if DT_PROP(PWM_NODE, ytmicro_adc_sync_trigger)
+#define EXPECTED_ADC_HW_TRIG_SRC YTM32_TMU_SRC_ETMR0_INIT_TRIG
+#elif DT_NODE_HAS_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)
+#define EXPECTED_ADC_HW_TRIG_SRC YTM32_TMU_SRC_ETMR0_EXT_TRIG
+#else
+#define EXPECTED_ADC_HW_TRIG_SRC UINT32_MAX
+#endif
+
+#if EXPECTED_ADC_HW_TRIG_SRC != UINT32_MAX
+BUILD_ASSERT(ADC_HW_TRIG_SRC == EXPECTED_ADC_HW_TRIG_SRC,
+	     "adc0 ytmicro,hw-trigger-source does not match the eTMR ADC trigger source");
+#endif
+
 static bool otrig_initten_set(void)
 {
-	uint32_t v = sys_read32((mem_addr_t)(ETMR0_BASE + ETMR_OTRIG_OFF));
+	return (ETMR0_REG->OTRIG & eTMR_OTRIG_INITTEN_MASK) != 0U;
+}
 
-	return (v & ETMR_OTRIG_INITTEN) != 0U;
+static bool ch_val0ten_set(uint8_t ch)
+{
+	return (ETMR0_REG->CH[ch].CTRL & eTMR_CH_CTRL_VAL0TEN_MASK) != 0U;
 }
 
 /* ── suite ───────────────────────────────────────────────────────────── */
@@ -118,6 +150,63 @@ static void ovf_counting_cb(void *user_data)
 {
 	ARG_UNUSED(user_data);
 	g_ovf_count++;
+}
+
+/* Calibration: capture CPU cycle timestamps for two consecutive OVFs. */
+static void cal_ovf_cb(void *user_data)
+{
+	ARG_UNUSED(user_data);
+	uint32_t t = k_cycle_get_32();
+
+	if (g_cal_count == 0U) {
+		g_cal_t0 = t;
+		g_cal_count = 1U;
+	} else if (g_cal_count == 1U) {
+		g_cal_t1 = t;
+		g_cal_count = 2U;
+		k_sem_give(&g_dma_sem);
+	}
+}
+
+/*
+ * Zero-latency callback for latency measurement.
+ * Called from ZL DMA ISR (NVIC prio 0, never masked).
+ * MUST NOT call any Zephyr kernel APIs.
+ */
+static void latency_zl_cb(const struct device *dev, uint16_t *buf,
+			   uint8_t ch_count, uint16_t depth, void *user_data)
+{
+	g_dma_cnt = ETMR0_REG->CNT;
+	ARG_UNUSED(dev);
+	ARG_UNUSED(buf);
+	ARG_UNUSED(user_data);
+	g_dma_ch_count = ch_count;
+	g_dma_depth    = depth;
+	g_dma_cb_count++;
+	g_zli_lock_count++;
+	if (g_irq_lock_active) {
+		g_zli_during_lock = true;
+	}
+}
+
+/*
+ * Notification callback for latency measurement.
+ * Called from the ADC driver's software-pended normal ISR context.
+ * Safe to call k_sem_give here.
+ */
+static void latency_notify_cb(const struct device *dev, uint16_t *buf,
+			      uint8_t ch_count, uint16_t depth, void *user_data)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(buf);
+	ARG_UNUSED(ch_count);
+	ARG_UNUSED(depth);
+	ARG_UNUSED(user_data);
+	g_notify_lock_count++;
+	if (g_irq_lock_active) {
+		g_notify_during_lock = true;
+	}
+	k_sem_give(&g_dma_sem);
 }
 
 static void *trigger_chain_setup(void)
@@ -147,13 +236,22 @@ ZTEST(trigger_chain, test_stage1_pwm)
 	zassert_true(g_ovf_count > 0,
 		     "eTMR0 OVF never fired — timer not counting");
 
-	/* Trigger source is emitting: the driver programmed OTRIG.INITTEN
-	 * (board sets ytmicro,adc-sync-trigger).  The INIT-match event rides the
-	 * eTMR0_INIT_TRIG line that the ADC routes — this is what feeds the TMU.
+	/* Trigger source is emitting.  Two mutually exclusive DTS configurations:
+	 *   ytmicro,adc-sync-trigger    → OTRIG.INITTEN → TMU slot 22 (INIT_TRIG)
+	 *   ytmicro,adc-mid-trig-channel → CH[n].CTRL.VAL0TEN → TMU slot 23 (EXT_TRIG)
 	 */
+#if DT_PROP(PWM_NODE, ytmicro_adc_sync_trigger)
 	zassert_true(otrig_initten_set(),
 		     "OTRIG.INITTEN not set — eTMR0 is not emitting INIT_TRIG; "
 		     "check ytmicro,adc-sync-trigger on the etmr0 node");
+#elif DT_NODE_HAS_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)
+	zassert_true(ch_val0ten_set(DT_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)),
+		     "CH%u.CTRL.VAL0TEN not set — eTMR0 OC mid-trig not armed; "
+		     "check ytmicro,adc-mid-trig-channel on the etmr0 node",
+		     DT_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel));
+#else
+	ztest_test_skip();
+#endif
 }
 
 /* ── stage 2: TMU routes the trigger to the ADC ──────────────────────── */
@@ -165,16 +263,16 @@ ZTEST(trigger_chain, test_stage2_tmu_route)
 
 	zassume_true(device_is_ready(tmu), "tmu0 not ready");
 
-	ret = ytm32_tmu_route(tmu, YTM32_TMU_SRC_ETMR0_INIT_TRIG,
+	ret = ytm32_tmu_route(tmu, ADC_HW_TRIG_SRC,
 			      YTM32_TMU_TARGET_ADC0_EXT_TRIG);
 	zassert_equal(ret, 0, "ytm32_tmu_route failed: %d", ret);
 
 	uint32_t src = ytm32_tmu_get_route(tmu, YTM32_TMU_TARGET_ADC0_EXT_TRIG);
 
-	zassert_equal(src, (uint32_t)YTM32_TMU_SRC_ETMR0_INIT_TRIG,
+	zassert_equal(src, (uint32_t)ADC_HW_TRIG_SRC,
 		      "TMU route read-back = %u, expected %u (route register not "
 		      "programmed — check TMU clock/device)",
-		      src, YTM32_TMU_SRC_ETMR0_INIT_TRIG);
+		      src, (uint32_t)ADC_HW_TRIG_SRC);
 }
 
 /* ── stage 3: ADC accepts the trigger and DMA moves one batch (SW) ────── */
@@ -297,10 +395,10 @@ ZTEST(trigger_chain, test_stage5_hw_chain)
 	zassert_equal(setup_channel(0), 0, "channel 0 setup failed");
 	zassert_equal(setup_channel(1), 0, "channel 1 setup failed");
 
-	/* HARDWARE trigger: each batch is paced by the eTMR INIT-match pulse
-	 * (INIT_TRIG) routed through the TMU, NOT by free-running conversion.
-	 * The PWM runs at 20 kHz, so one trigger arrives every ~50 µs and a
-	 * DMA_DEPTH-deep batch completes in ~DMA_DEPTH*50 µs.
+	/* HARDWARE trigger: each batch is paced by the eTMR trigger routed
+	 * through the TMU, NOT by free-running conversion.  The PWM runs at
+	 * 20 kHz, so one trigger arrives every ~50 µs and a DMA_DEPTH-deep
+	 * batch completes in ~DMA_DEPTH*50 µs.
 	 */
 	struct adc_ytm32_dma_config cfg = {
 		.channels   = DMA_CHANNELS,
@@ -327,8 +425,8 @@ ZTEST(trigger_chain, test_stage5_hw_chain)
 		ret = k_sem_take(&g_dma_sem, K_MSEC(100));
 		zassert_equal(ret, 0,
 			      "hw batch %u timed out after %u batches — no eTMR "
-			      "trigger reached the ADC (check OTRIG.INITTEN, TMU "
-			      "route to INIT_TRIG, CIM ADC0_TRIG_SEL=2)",
+			      "trigger reached the ADC (check trigger-enable bit, TMU"
+			      "route, CIM ADC0_TRIG_SEL=2)",
 			      i, g_dma_cb_count);
 		zassert_equal(g_dma_ch_count, DMA_CH_COUNT,
 			      "hw batch %u: ch_count=%u", i, g_dma_ch_count);
@@ -366,4 +464,162 @@ ZTEST(trigger_chain, test_stage5_hw_chain)
 	zassert_true(us_per_batch < 2000U,
 		     "cadence %u µs/batch too slow — check PWM trigger delivery",
 		     us_per_batch);
+}
+
+/* ── stage 6: single-trigger latency (eTMR trigger → DMA ISR entry) ──── */
+
+ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
+{
+	/* Step 1: calibrate eTMR counter clock against CPU cycle counter.
+	 * Time two consecutive OVF interrupts → period in CPU cycles.
+	 * Read MOD-INIT+1 → inclusive eTMR period in counter ticks.
+	 * This avoids hard-coding any clock frequency.
+	 */
+	g_cal_count = 0U;
+	k_sem_reset(&g_dma_sem);
+	pwm_ytm32_register_ovf_cb(pwm_dev(), cal_ovf_cb, NULL);
+	int ret = k_sem_take(&g_dma_sem, K_MSEC(10));
+	pwm_ytm32_register_ovf_cb(pwm_dev(), NULL, NULL);
+	zassert_equal(ret, 0, "calibration OVF timeout — eTMR not running");
+
+	uint32_t period_cpu_cyc = g_cal_t1 - g_cal_t0;
+	uint32_t period_us      = k_cyc_to_us_near32(period_cpu_cyc);
+	uint32_t init_val       = ETMR0_REG->INIT;
+	uint32_t mod_val        = ETMR0_REG->MOD;
+	uint32_t period_ticks   = mod_val - init_val + 1U;
+	uint32_t trigger_ref;
+	const char *trigger_name;
+
+#if ADC_HW_TRIG_SRC == YTM32_TMU_SRC_ETMR0_INIT_TRIG
+	/* INIT_TRIG fires one tick after TOF/OVF, when the counter just wrapped. */
+	trigger_ref = init_val + 1U;
+	trigger_name = "INIT_TRIG";
+#elif ADC_HW_TRIG_SRC == YTM32_TMU_SRC_ETMR0_EXT_TRIG
+	/* EXT_TRIG is driven by the configured OC mid-trigger channel's VAL0. */
+	trigger_ref = ETMR0_REG->CH[DT_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)].VAL0;
+	trigger_name = "EXT_TRIG";
+#else
+	ztest_test_skip();
+#endif
+
+	TC_PRINT("stage6 cal: period=%u µs  period_ticks=%u  init=%u  mod=%u  %s_ref=%u\n",
+		 period_us, period_ticks, init_val, mod_val, trigger_name, trigger_ref);
+
+	zassert_true(period_ticks > 0U, "invalid eTMR period");
+
+	/* Step 2: start hardware-triggered DMA with depth=1 so each eTMR trigger
+	 * produces exactly one DMA interrupt, giving a true per-trigger latency.
+	 */
+	zassert_equal(setup_channel(0), 0, "channel 0 setup failed");
+	zassert_equal(setup_channel(1), 0, "channel 1 setup failed");
+
+	struct adc_ytm32_dma_config cfg = {
+		.channels   = DMA_CHANNELS,
+		.trigger    = ADC_YTM32_DMA_TRIGGER_HARDWARE,
+		.resolution = ADC_RES_12BIT,
+		.buf        = g_latency_buf,
+		.depth      = LATENCY_DEPTH,
+		.zl_cb      = latency_zl_cb,      /* reads CNT at DMA ISR entry */
+		.cb         = latency_notify_cb,  /* k_sem_give from normal callback */
+		.user_data  = NULL,
+	};
+
+	memset(g_latency_buf, 0xFF, sizeof(g_latency_buf));
+	k_sem_reset(&g_dma_sem);
+	g_dma_cb_count = 0U;
+
+	ret = adc_ytm32_dma_start(adc_dev(), &cfg);
+	zassert_equal(ret, 0, "adc_ytm32_dma_start (latency) failed: %d", ret);
+
+	/* Step 3: collect LATENCY_SAMPLES measurements.
+	 * latency_ticks = CNT_at_DMA_ISR - counter value at the configured trigger.
+	 * If the counter wrapped before the ISR, account for the inclusive period.
+	 */
+	uint32_t lat_min = UINT32_MAX, lat_max = 0U, lat_sum = 0U;
+
+	for (uint32_t i = 0U; i < LATENCY_SAMPLES; i++) {
+		if (i > 0U) {
+			zassert_equal(adc_ytm32_dma_resume(adc_dev()), 0,
+				      "sample %u: resume failed", i);
+		}
+		ret = k_sem_take(&g_dma_sem, K_MSEC(100));
+		zassert_equal(ret, 0, "sample %u timed out", i);
+
+		uint32_t cnt = g_dma_cnt;
+		uint32_t lat_ticks = (cnt >= trigger_ref) ?
+			(cnt - trigger_ref) : (period_ticks - trigger_ref + cnt);
+
+		lat_min = MIN(lat_min, lat_ticks);
+		lat_max = MAX(lat_max, lat_ticks);
+		lat_sum += lat_ticks;
+	}
+
+	adc_ytm32_dma_stop(adc_dev());
+
+	/* Convert ticks → µs using calibrated period. */
+	uint32_t lat_avg = lat_sum / LATENCY_SAMPLES;
+	uint32_t min_us  = lat_min * period_us / period_ticks;
+	uint32_t avg_us  = lat_avg * period_us / period_ticks;
+	uint32_t max_us  = lat_max * period_us / period_ticks;
+
+	TC_PRINT("stage6: %s→DMA-ISR latency (n=%u, depth=1):\n"
+		 "  ticks: min=%u  avg=%u  max=%u  (period=%u ticks)\n"
+		 "  time:  min=%u µs  avg=%u µs  max=%u µs\n",
+		 trigger_name, LATENCY_SAMPLES,
+		 lat_min, lat_avg, lat_max, period_ticks,
+		 min_us, avg_us, max_us);
+}
+
+/* ── stage 7: DMA ZLI bypasses irq_lock; normal cb is deferred ───────── */
+
+ZTEST(trigger_chain, test_stage7_dma_zli_during_irq_lock)
+{
+	zassert_equal(setup_channel(0), 0, "channel 0 setup failed");
+	zassert_equal(setup_channel(1), 0, "channel 1 setup failed");
+
+	struct adc_ytm32_dma_config cfg = {
+		.channels   = DMA_CHANNELS,
+		.trigger    = ADC_YTM32_DMA_TRIGGER_HARDWARE,
+		.resolution = ADC_RES_12BIT,
+		.buf        = g_latency_buf,
+		.depth      = LATENCY_DEPTH,
+		.zl_cb      = latency_zl_cb,
+		.cb         = latency_notify_cb,
+		.user_data  = NULL,
+	};
+
+	memset(g_latency_buf, 0xFF, sizeof(g_latency_buf));
+	k_sem_reset(&g_dma_sem);
+	g_dma_cb_count = 0U;
+	g_zli_lock_count = 0U;
+	g_notify_lock_count = 0U;
+	g_zli_during_lock = false;
+	g_notify_during_lock = false;
+	g_irq_lock_active = false;
+
+	int ret = adc_ytm32_dma_start(adc_dev(), &cfg);
+	zassert_equal(ret, 0, "adc_ytm32_dma_start (zli lock) failed: %d", ret);
+
+	/* Hold irq_lock across several PWM periods.  A real zero-latency DMA ISR
+	 * must still execute and record g_zli_during_lock while the normal notify
+	 * ISR remains masked until irq_unlock().
+	 */
+	unsigned int key = irq_lock();
+	g_irq_lock_active = true;
+	for (volatile uint32_t i = 0U; i < 200000U && !g_zli_during_lock; i++) {
+	}
+	bool zli_hit = g_zli_during_lock;
+	bool notify_hit_while_locked = g_notify_during_lock;
+	g_irq_lock_active = false;
+	irq_unlock(key);
+
+	ret = k_sem_take(&g_dma_sem, K_MSEC(100));
+	adc_ytm32_dma_stop(adc_dev());
+
+	zassert_true(zli_hit,
+		     "DMA zl_cb did not run while irq_lock was active — DMA ch8 is not zero-latency");
+	zassert_false(notify_hit_while_locked,
+		      "normal DMA cb ran while irq_lock was active — notify callback is not deferred");
+	zassert_equal(ret, 0, "normal DMA callback did not run after irq_unlock");
+	zassert_true(g_notify_lock_count > 0U, "normal DMA callback never ran");
 }

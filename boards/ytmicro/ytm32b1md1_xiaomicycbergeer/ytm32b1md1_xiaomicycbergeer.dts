@@ -81,11 +81,12 @@
 
 /* ADC0 DMA + hardware-trigger resources for this board (eTMR→TMU→ADC chain).
  * DMA ch8, DMA_REQ_ADC0=42 (ch0~ch7 reserved for SPI0~SPI3).
- * TMU trigger: eTMR0 INIT_TRIG (slot 22), enabled by ytmicro,adc-sync-trigger
- * on etmr0 (sets OTRIG.INITTEN).  Fires at each PWM period (counter INIT match),
- * giving center-of-period current sampling for center-aligned PWM.
- * MD1 hardware: INIT_TRIG path works; EXT_TRIG (slot 23) does not deliver
- * the trigger reliably on MD1. See test_trigger_chain.c stage5 comments.
+ * TMU trigger: eTMR0 EXT_TRIG (slot 23), driven by etmr0 CH6 OC VAL0TEN
+ * (ytmicro,adc-mid-trig-channel = <6>).  CH6 VAL0 = MOD/2; fires at the
+ * counter mid-point of each PWM period (center-of-carrier for FOC current
+ * sampling).  This follows the MC official Etmr_Trigger_Adc_Demo pattern:
+ * eTMR_DRV_InitOutputCompare(CH, VAL0=MOD/2, enableExternalTrigger0=true)
+ * → CH[n].CTRL.VAL0TEN → eTMR0_EXT_TRIG (slot 23) → ADC0_EXT_TRIG.
  * CIM trigger select=2: TMU output synchronised by ADC functional clock
  * (bus-clock sync =1 can drop the edge). See RM §29.4.3.4.
  */
@@ -93,7 +94,7 @@
 	status = "okay";
 	dmas = <&dma0 8 42>;
 	dma-names = "rx";
-	ytmicro,hw-trigger-source = <YTM32_TMU_SRC_ETMR0_INIT_TRIG>;
+	ytmicro,hw-trigger-source = <YTM32_TMU_SRC_ETMR0_EXT_TRIG>;
 	ytmicro,tmu = <&tmu0>;
 	ytmicro,cim-trigger-select = <2>;
 };
@@ -178,9 +179,10 @@
 	 * so SysTick cannot preempt the OVF ISR and corrupt the sem_give path.
 	 * prio 0 and 1 sit at or above SysTick and risk mid-ISR preemption. */
 	interrupts = <99 0>, <100 0>, <101 0>, <102 0>, <103 0>, <104 2>;
-	/* Enable INIT-match output trigger (OTRIG.INITTEN=1).
-	 * Fires eTMR0_INIT_TRIG (TMU slot 22) → ADC0_EXT_TRIG at each PWM period.
-	 * MD1 hardware: INIT_TRIG path works; EXT_TRIG (slot 23, MIDTEN) does not.
+	/* CH6 as OC mid-period ADC trigger (VAL0 = MOD/2, VAL0TEN=1).
+	 * Fires eTMR0_EXT_TRIG (TMU slot 23) at the carrier mid-point each period.
+	 * CH0-CH5 are complementary PWM; CH6/CH7 are free for OC use.
+	 * Mutually exclusive with ytmicro,adc-sync-trigger (INITTEN, slot 22).
 	 */
-	ytmicro,adc-sync-trigger;
+	ytmicro,adc-mid-trig-channel = <6>;
 };

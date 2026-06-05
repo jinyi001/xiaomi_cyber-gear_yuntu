@@ -7,6 +7,8 @@
  */
 
 #include <zephyr/ztest.h>
+#include <zephyr/kernel.h>
+#include <zephyr/toolchain.h>
 #include "arm_math.h"
 #include "../../src/foc/foc_loop.h"
 #include "../../src/foc/svpwm.h"
@@ -15,7 +17,11 @@
 #define VQ           12.0f     /* Vq = Vbus/2, well within linear range */
 #define INV_VBUS     (1.0f / VBUS)
 #define FOC_POLE_PAIRS 4U      /* test fixture: 4-pole-pair motor */
+#define FOC_BENCH_SAMPLES 256U
+#define FOC_CURRENT_LOOP_BUDGET_US 50U  /* 20 kHz carrier / current-loop period */
 #define EPS     1e-4f          /* float tolerance */
+
+static volatile uint16_t g_foc_bench_sink;
 
 static inline bool near(float a, float b)
 {
@@ -135,7 +141,7 @@ ZTEST(foc_math, test_svpwm_overmodulation_clamped)
  * Test helper — previously a public FOC API, now inlined into foc_loop.c.
  * Replicates: elec_angle → inv-Park(Vd=0,Vq) → SVPWM → Q15 duties.
  */
-static void foc_compute_duty_q15(float mech_deg, float vq, float inv_vbus,
+static void __noinline foc_compute_duty_q15(float mech_deg, float vq, float inv_vbus,
 				  uint16_t *da, uint16_t *db, uint16_t *dc)
 {
 	float elec_deg = mech_deg * (float)FOC_POLE_PAIRS;
@@ -147,6 +153,30 @@ static void foc_compute_duty_q15(float mech_deg, float vq, float inv_vbus,
 	float sin_e, cos_e;
 
 	arm_sin_cos_f32(elec_deg, &sin_e, &cos_e);
+
+	float Valpha, Vbeta;
+
+	arm_inv_park_f32(0.0f, vq, &Valpha, &Vbeta, sin_e, cos_e);
+
+	float da_f, db_f, dc_f;
+
+	svpwm(Valpha, Vbeta, inv_vbus, &da_f, &db_f, &dc_f);
+
+	*da = (uint16_t)(da_f * (float)FOC_DUTY_MAX);
+	*db = (uint16_t)(db_f * (float)FOC_DUTY_MAX);
+	*dc = (uint16_t)(dc_f * (float)FOC_DUTY_MAX);
+}
+
+static void __noinline foc_current_loop_math_q15(float ia, float ib,
+						  float sin_e, float cos_e,
+						  float vq, float inv_vbus,
+						  float *id, float *iq,
+						  uint16_t *da, uint16_t *db, uint16_t *dc)
+{
+	float Ialpha, Ibeta;
+
+	arm_clarke_f32(ia, ib, &Ialpha, &Ibeta);
+	arm_park_f32(Ialpha, Ibeta, id, iq, sin_e, cos_e);
 
 	float Valpha, Vbeta;
 
@@ -196,6 +226,95 @@ ZTEST(foc_math, test_foc_compute_electrical_angle_wrap)
 	zassert_equal(da0, da1, "da changed across one electrical turn");
 	zassert_equal(db0, db1, "db changed across one electrical turn");
 	zassert_equal(dc0, dc1, "dc changed across one electrical turn");
+}
+
+ZTEST(foc_math, test_foc_voltage_duty_timing_budget)
+{
+	uint16_t da, db, dc;
+	uint32_t min_cycles = UINT32_MAX;
+	uint32_t max_cycles = 0U;
+	uint64_t total_cycles = 0U;
+
+	/* Warm FPU/CMSIS paths once before sampling. */
+	foc_compute_duty_q15(0.0f, VQ, INV_VBUS, &da, &db, &dc);
+
+	for (uint32_t i = 0U; i < FOC_BENCH_SAMPLES; i++) {
+		float mech_deg = (float)((i * 17U) % 360U);
+		uint32_t t0 = k_cycle_get_32();
+
+		foc_compute_duty_q15(mech_deg, VQ, INV_VBUS, &da, &db, &dc);
+
+		uint32_t elapsed_cycles = k_cycle_get_32() - t0;
+
+		if (elapsed_cycles < min_cycles) {
+			min_cycles = elapsed_cycles;
+		}
+		if (elapsed_cycles > max_cycles) {
+			max_cycles = elapsed_cycles;
+		}
+		total_cycles += elapsed_cycles;
+		g_foc_bench_sink ^= da ^ db ^ dc;
+	}
+
+	uint32_t avg_cycles = (uint32_t)(total_cycles / FOC_BENCH_SAMPLES);
+	uint32_t avg_ns = (uint32_t)(k_cyc_to_ns_near64(total_cycles) / FOC_BENCH_SAMPLES);
+	uint32_t min_ns = k_cyc_to_ns_near32(min_cycles);
+	uint32_t max_ns = k_cyc_to_ns_near32(max_cycles);
+
+	uint32_t max_us = (uint32_t)k_cyc_to_us_near32(max_cycles);
+	const char *status = max_us < FOC_CURRENT_LOOP_BUDGET_US ? "OK" : "OVER_BUDGET";
+
+	TC_PRINT("foc_math: voltage_duty %u samples avg=%u cycles/%u ns min=%u cycles/%u ns max=%u cycles/%u ns/%u us (20kHz budget=%u us %s)\n",
+		 FOC_BENCH_SAMPLES, avg_cycles, avg_ns, min_cycles, min_ns,
+		 max_cycles, max_ns, max_us, FOC_CURRENT_LOOP_BUDGET_US, status);
+}
+
+ZTEST(foc_math, test_foc_current_loop_timing_budget)
+{
+	uint16_t da, db, dc;
+	float id, iq;
+	uint32_t min_cycles = UINT32_MAX;
+	uint32_t max_cycles = 0U;
+	uint64_t total_cycles = 0U;
+
+	/* Measure the future current-loop math hot path using cached sin/cos. */
+	foc_current_loop_math_q15(1.0f, -0.5f, 0.0f, 1.0f, VQ, INV_VBUS,
+					&id, &iq, &da, &db, &dc);
+
+	for (uint32_t i = 0U; i < FOC_BENCH_SAMPLES; i++) {
+		float sin_e, cos_e;
+		float ia = 1.0f + (float)(i % 7U) * 0.125f;
+		float ib = -0.5f + (float)(i % 5U) * 0.125f;
+
+		arm_sin_cos_f32((float)((i * 17U) % 360U), &sin_e, &cos_e);
+
+		uint32_t t0 = k_cycle_get_32();
+
+		foc_current_loop_math_q15(ia, ib, sin_e, cos_e, VQ, INV_VBUS,
+					  &id, &iq, &da, &db, &dc);
+
+		uint32_t elapsed_cycles = k_cycle_get_32() - t0;
+
+		if (elapsed_cycles < min_cycles) {
+			min_cycles = elapsed_cycles;
+		}
+		if (elapsed_cycles > max_cycles) {
+			max_cycles = elapsed_cycles;
+		}
+		total_cycles += elapsed_cycles;
+		g_foc_bench_sink ^= da ^ db ^ dc ^ (uint16_t)(id * 128.0f) ^ (uint16_t)(iq * 128.0f);
+	}
+
+	uint32_t avg_cycles = (uint32_t)(total_cycles / FOC_BENCH_SAMPLES);
+	uint32_t avg_ns = (uint32_t)(k_cyc_to_ns_near64(total_cycles) / FOC_BENCH_SAMPLES);
+	uint32_t min_ns = k_cyc_to_ns_near32(min_cycles);
+	uint32_t max_ns = k_cyc_to_ns_near32(max_cycles);
+	uint32_t max_us = (uint32_t)k_cyc_to_us_near32(max_cycles);
+	const char *status = max_us < FOC_CURRENT_LOOP_BUDGET_US ? "OK" : "OVER_BUDGET";
+
+	TC_PRINT("foc_math: current_loop_math %u samples avg=%u cycles/%u ns min=%u cycles/%u ns max=%u cycles/%u ns/%u us (20kHz budget=%u us %s)\n",
+		 FOC_BENCH_SAMPLES, avg_cycles, avg_ns, min_cycles, min_ns,
+		 max_cycles, max_ns, max_us, FOC_CURRENT_LOOP_BUDGET_US, status);
 }
 
 ZTEST(foc_math, test_foc_compute_overmodulation_clamped)
