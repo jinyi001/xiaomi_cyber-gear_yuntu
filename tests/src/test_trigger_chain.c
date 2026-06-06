@@ -25,14 +25,14 @@
  * Stage5 verifies the PWM-synchronised hardware-trigger path
  * (ADC_YTM32_DMA_TRIGGER_HARDWARE, eTMR->TMU->ADC).  The board selects the
  * eTMR trigger source in DTS (INIT_TRIG via ytmicro,adc-sync-trigger or
- * EXT_TRIG via ytmicro,adc-mid-trig-channel); ADC_HW_TRIG_SRC must match it.
+ * EXT_TRIG via ytmicro,adc-mid-trigger); ADC_HW_TRIG_SRC must match it.
  * PTU is NOT required (RM 29.4.3.4).
  *
  * Hardware notes:
  *   - adc0 inputs are not driven by a calibrated source, so data is only checked
  *     to be within the resolution range, never for absolute accuracy.
  *   - The board enables eTMR0 with either `ytmicro,adc-sync-trigger` or
- *     `ytmicro,adc-mid-trig-channel`, so the PWM driver programs the trigger
+ *     `ytmicro,adc-mid-trigger`, so the PWM driver programs the trigger
  *     source itself; these tests only verify the resulting register state.
  */
 
@@ -121,7 +121,7 @@ static int setup_channel(uint8_t ch)
 
 #if DT_PROP(PWM_NODE, ytmicro_adc_sync_trigger)
 #define EXPECTED_ADC_HW_TRIG_SRC YTM32_TMU_SRC_ETMR0_INIT_TRIG
-#elif DT_NODE_HAS_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)
+#elif DT_NODE_HAS_PROP(PWM_NODE, ytmicro_adc_mid_trigger)
 #define EXPECTED_ADC_HW_TRIG_SRC YTM32_TMU_SRC_ETMR0_EXT_TRIG
 #else
 #define EXPECTED_ADC_HW_TRIG_SRC UINT32_MAX
@@ -135,11 +135,6 @@ BUILD_ASSERT(ADC_HW_TRIG_SRC == EXPECTED_ADC_HW_TRIG_SRC,
 static bool otrig_initten_set(void)
 {
 	return (ETMR0_REG->OTRIG & eTMR_OTRIG_INITTEN_MASK) != 0U;
-}
-
-static bool ch_val0ten_set(uint8_t ch)
-{
-	return (ETMR0_REG->CH[ch].CTRL & eTMR_CH_CTRL_VAL0TEN_MASK) != 0U;
 }
 
 /* ── suite ───────────────────────────────────────────────────────────── */
@@ -237,18 +232,17 @@ ZTEST(trigger_chain, test_stage1_pwm)
 		     "eTMR0 OVF never fired — timer not counting");
 
 	/* Trigger source is emitting.  Two mutually exclusive DTS configurations:
-	 *   ytmicro,adc-sync-trigger    → OTRIG.INITTEN → TMU slot 22 (INIT_TRIG)
-	 *   ytmicro,adc-mid-trig-channel → CH[n].CTRL.VAL0TEN → TMU slot 23 (EXT_TRIG)
+	 *   ytmicro,adc-sync-trigger → OTRIG.INITTEN → TMU slot 22 (INIT_TRIG)
+	 *   ytmicro,adc-mid-trigger  → OTRIG.MIDTEN  → TMU slot 23 (EXT_TRIG)
 	 */
 #if DT_PROP(PWM_NODE, ytmicro_adc_sync_trigger)
 	zassert_true(otrig_initten_set(),
 		     "OTRIG.INITTEN not set — eTMR0 is not emitting INIT_TRIG; "
 		     "check ytmicro,adc-sync-trigger on the etmr0 node");
-#elif DT_NODE_HAS_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)
-	zassert_true(ch_val0ten_set(DT_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)),
-		     "CH%u.CTRL.VAL0TEN not set — eTMR0 OC mid-trig not armed; "
-		     "check ytmicro,adc-mid-trig-channel on the etmr0 node",
-		     DT_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel));
+#elif DT_NODE_HAS_PROP(PWM_NODE, ytmicro_adc_mid_trigger)
+	zassert_true((ETMR0_REG->OTRIG & eTMR_OTRIG_MIDTEN_MASK) != 0U,
+		     "OTRIG.MIDTEN not set — eTMR0 is not emitting EXT_TRIG; "
+		     "check ytmicro,adc-mid-trigger on the etmr0 node");
 #else
 	ztest_test_skip();
 #endif
@@ -495,8 +489,8 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 	trigger_ref = init_val + 1U;
 	trigger_name = "INIT_TRIG";
 #elif ADC_HW_TRIG_SRC == YTM32_TMU_SRC_ETMR0_EXT_TRIG
-	/* EXT_TRIG is driven by the configured OC mid-trigger channel's VAL0. */
-	trigger_ref = ETMR0_REG->CH[DT_PROP(PWM_NODE, ytmicro_adc_mid_trig_channel)].VAL0;
+	/* MIDTEN fires when counter = MID register (MID = MOD/2). */
+	trigger_ref = ETMR0_REG->MID;
 	trigger_name = "EXT_TRIG";
 #else
 	ztest_test_skip();

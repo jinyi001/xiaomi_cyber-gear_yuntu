@@ -2,7 +2,9 @@
  * Test-only DTS overlay.
  *
  * CAN0: software loopback uses no external bus, but the driver still applies
- * pinctrl during init.  No transceiver is required for these CAN tests.
+ * pinctrl during init.  Use the real board pins from Netlist_Schematic3:
+ * U5.6/PTE4=CAN_RXD, U5.5/PTE5=CAN_TXD, leaving U5.34/PTB0 free for
+ * PVDD_SENSE (ADC0_SE4).
  * ADC0: enables the peripheral for init/driver tests; actual channel
  *       reading requires an external analog signal on the relevant pin.
  * eTMR0: autostart required for trigger_chain stage1+ (counter must run to
@@ -12,8 +14,14 @@
 &pinctrl {
 	can0_default: can0_default {
 		group1 {
-			pinmux = <YTM32_PTB0_CAN0_RX>,
-				 <YTM32_PTB1_CAN0_TX>;
+			pinmux = <YTM32_PTE4_CAN0_RX>,
+				 <YTM32_PTE5_CAN0_TX>;
+		};
+	};
+
+	adc0_default: adc0_default {
+		group1 {
+			pinmux = <YTM32_PTB0_ADC0_SE4>;
 		};
 	};
 };
@@ -27,6 +35,8 @@
 &adc0 {
 	status = "okay";
 	#io-channel-cells = <1>;
+	pinctrl-0 = <&adc0_default>;
+	pinctrl-names = "default";
 };
 
 &etmr0 {
