@@ -37,14 +37,22 @@ if(DEFINED ZTEST_SUITE_FILTER)
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "trigger_chain")
         # Staged eTMR -> TMU -> ADC -> DMA hardware-trigger chain tests.
         set(TEST_SOURCES src/test_trigger_chain.c)
+    elseif("${ZTEST_SUITE_FILTER}" STREQUAL "foc_openloop" OR
+           "${ZTEST_SUITE_FILTER}" STREQUAL "foc_openloop_hw")
+        # Open-loop rotation pipeline: pure math + hardware smoke (both in one file).
+        # foc_openloop_hw uses foc_init/start/stop with the real PWM + encoder.
+        # The motor rotation test inside foc_openloop_hw skips if gate driver absent.
+        set(TEST_SOURCES src/test_foc_openloop.c ../src/foc/foc_loop.c ../src/foc/angle_cache.c)
     else()
         message(FATAL_ERROR "Unknown ZTEST_SUITE_FILTER: ${ZTEST_SUITE_FILTER}. "
-            "Valid values: as5047p gate_driver shared_bus foc_math pwm_ovf can_loopback flash_rw adc_sample trigger_chain")
+            "Valid values: as5047p gate_driver shared_bus foc_math pwm_ovf can_loopback "
+            "flash_rw adc_sample trigger_chain foc_openloop foc_openloop_hw")
     endif()
 else()
     set(YTM32_TEST_EXPECTED_SUITE "all")
     set(TEST_SOURCES
         src/test_foc_math.c
+        src/test_foc_openloop.c
         src/test_pwm_ovf.c
         src/test_as5047p.c
         src/test_6edl7141.c

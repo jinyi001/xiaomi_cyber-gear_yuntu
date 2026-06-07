@@ -89,4 +89,22 @@ void foc_start(float vq);
 /** @brief Stop output (all duties → 50 %, zero net voltage). */
 void foc_stop(void);
 
+/**
+ * @brief Pure-math FOC step — no hardware side effects.
+ *
+ * Runs Clarke → Park → InvPark → SVPWM on the supplied inputs and writes
+ * the three duty cycles to the output pointers.  Intended for unit tests
+ * and timing benchmarks only; production code uses foc_adc_dma_cb().
+ *
+ * @param sin_e, cos_e  Electrical angle (sin/cos)
+ * @param vq            Quadrature voltage command (V)
+ * @param inv_vbus      Reciprocal of DC-link voltage (1/V)
+ * @param ia, ib        Phase-A and phase-B currents (A)
+ * @param out_da/db/dc  Duty cycle outputs [0, 1]
+ */
+void foc_math_step(float sin_e, float cos_e,
+		   float vq, float inv_vbus,
+		   float ia, float ib,
+		   float *out_da, float *out_db, float *out_dc);
+
 #endif /* APP_FOC_FOC_LOOP_H_ */

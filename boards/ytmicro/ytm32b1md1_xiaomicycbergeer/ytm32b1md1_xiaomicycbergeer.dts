@@ -7,6 +7,7 @@
 #include <ytmicro/ytm32/ytm32b1md1.dtsi>
 #include <zephyr/dt-bindings/pinctrl/ytm32b1md1-pinctrl.h>
 #include <zephyr/dt-bindings/gpio/gpio.h>
+#include <zephyr/dt-bindings/adc/ytm32b1md1-adc.h>
 
 / {
 	model = "Xiaomi CYC Bergeer YTM32B1MD1 board";
@@ -87,8 +88,8 @@
  * MIDTEN (OTRIG register) maps to EXT_TRIG (slot 23), NOT INIT_TRIG (slot 22);
  * only INITEN maps to INIT_TRIG.
  * No eTMR channel is consumed; MID tracks MOD automatically on period change.
- * CIM trigger select=2: TMU output synchronised by ADC functional clock
- * (bus-clock sync =1 can drop the edge). See RM §29.4.3.4.
+ * CIM trigger select: TMU output synchronised by ADC functional clock
+ * (bus-clock sync can drop the edge). See RM §29.4.3.4.
  */
 &adc0 {
 	status = "okay";
@@ -96,7 +97,7 @@
 	dma-names = "rx";
 	ytmicro,hw-trigger-source = <YTM32_TMU_SRC_ETMR0_EXT_TRIG>;
 	ytmicro,tmu = <&tmu0>;
-	ytmicro,cim-trigger-select = <2>;
+	ytmicro,cim-trigger-select = <YTM32B1MD1_CIM_ADC0_TRIG_SEL_TMU_ADCCLK>;
 };
 
 &spi3 {
