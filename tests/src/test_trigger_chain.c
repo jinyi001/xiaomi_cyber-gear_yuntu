@@ -46,6 +46,7 @@
 #include <zephyr/drivers/adc/adc_ytm32.h>
 #include <zephyr/drivers/pwm/pwm_ytm32_etmr.h>
 #include <zephyr/drivers/misc/ytm32_tmu.h>
+#include <zephyr/drivers/dma/ytm32_dma_zli_timing.h>
 #include <zephyr/dt-bindings/tmu/ytm32b1md1-tmu.h>
 #include <zephyr/sys/util.h>
 #include <YTM32B1MD1.h>
@@ -209,6 +210,15 @@ static void *trigger_chain_setup(void)
 	zassume_true(device_is_ready(pwm_dev()), "eTMR0 (motor-pwm) not ready");
 	zassume_true(device_is_ready(adc_dev()), "adc0 not ready");
 	zassume_true(device_is_ready(tmu_dev()), "tmu0 not ready");
+
+#if defined(CONFIG_DMA_YTM32_CH8_ZLI_TIMING)
+	CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+	DWT->CYCCNT = 0U;
+	DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+	zassert_true((DWT->CTRL & DWT_CTRL_NOCYCCNT_Msk) == 0U,
+		     "DWT cycle counter not implemented on this CPU");
+#endif
+
 	return NULL;
 }
 
@@ -522,6 +532,7 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 	k_sem_reset(&g_dma_sem);
 	g_dma_cb_count = 0U;
 
+	ytm32_dma_zli_timing_reset(8U);
 	ret = adc_ytm32_dma_start(adc_dev(), &cfg);
 	zassert_equal(ret, 0, "adc_ytm32_dma_start (latency) failed: %d", ret);
 
@@ -531,8 +542,22 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 	 */
 	uint32_t lat_min = UINT32_MAX, lat_max = 0U, lat_sum = 0U;
 
+#if defined(CONFIG_DMA_YTM32_CH8_ZLI_TIMING)
+	/* DWT cycle-level per-stage accumulation. */
+	uint32_t zli_total_min = UINT32_MAX, zli_total_max = 0U, zli_total_sum = 0U;
+	uint32_t adc_top_min = UINT32_MAX, adc_top_max = 0U, adc_top_sum = 0U;
+	uint32_t dma_stop_min = UINT32_MAX, dma_stop_max = 0U, dma_stop_sum = 0U;
+	uint32_t zlcb_min = UINT32_MAX, zlcb_max = 0U, zlcb_sum = 0U;
+	uint32_t nvic_pend_min = UINT32_MAX, nvic_pend_max = 0U, nvic_pend_sum = 0U;
+	uint32_t hal_irq_min = UINT32_MAX, hal_irq_max = 0U, hal_irq_sum = 0U;
+	uint32_t vendor_bridge_min = UINT32_MAX, vendor_bridge_max = 0U, vendor_bridge_sum = 0U;
+	uint32_t notify_lat_min = UINT32_MAX, notify_lat_max = 0U, notify_lat_sum = 0U;
+	struct ytm32_dma_zli_timing_snapshot snap;
+#endif
+
 	for (uint32_t i = 0U; i < LATENCY_SAMPLES; i++) {
 		if (i > 0U) {
+			ytm32_dma_zli_timing_reset(8U);
 			zassert_equal(adc_ytm32_dma_resume(adc_dev()), 0,
 				      "sample %u: resume failed", i);
 		}
@@ -546,6 +571,54 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 		lat_min = MIN(lat_min, lat_ticks);
 		lat_max = MAX(lat_max, lat_ticks);
 		lat_sum += lat_ticks;
+
+#if defined(CONFIG_DMA_YTM32_CH8_ZLI_TIMING)
+		ytm32_dma_zli_timing_snapshot(&snap);
+		zassert_true(snap.valid, "sample %u: ZLI timing snapshot invalid", i);
+
+		uint32_t d;
+		d = snap.irq_exit - snap.irq_entry;
+		zli_total_min = MIN(zli_total_min, d);
+		zli_total_max = MAX(zli_total_max, d);
+		zli_total_sum += d;
+
+		d = snap.hal_irq_exit - snap.hal_irq_entry;
+		hal_irq_min = MIN(hal_irq_min, d);
+		hal_irq_max = MAX(hal_irq_max, d);
+		hal_irq_sum += d;
+
+		d = snap.vendor_bridge_exit - snap.vendor_bridge_entry;
+		vendor_bridge_min = MIN(vendor_bridge_min, d);
+		vendor_bridge_max = MAX(vendor_bridge_max, d);
+		vendor_bridge_sum += d;
+
+		d = snap.adc_dma_cb_exit - snap.adc_dma_cb_entry;
+		adc_top_min = MIN(adc_top_min, d);
+		adc_top_max = MAX(adc_top_max, d);
+		adc_top_sum += d;
+
+		d = snap.dma_stop_end - snap.dma_stop_begin;
+		dma_stop_min = MIN(dma_stop_min, d);
+		dma_stop_max = MAX(dma_stop_max, d);
+		dma_stop_sum += d;
+
+		d = snap.zl_cb_end - snap.zl_cb_begin;
+		zlcb_min = MIN(zlcb_min, d);
+		zlcb_max = MAX(zlcb_max, d);
+		zlcb_sum += d;
+
+		d = snap.nvic_pend_end - snap.nvic_pend_begin;
+		nvic_pend_min = MIN(nvic_pend_min, d);
+		nvic_pend_max = MAX(nvic_pend_max, d);
+		nvic_pend_sum += d;
+
+		if (snap.notify_isr_entry > snap.nvic_pend_end) {
+			d = snap.notify_isr_entry - snap.nvic_pend_end;
+			notify_lat_min = MIN(notify_lat_min, d);
+			notify_lat_max = MAX(notify_lat_max, d);
+			notify_lat_sum += d;
+		}
+#endif
 	}
 
 	adc_ytm32_dma_stop(adc_dev());
@@ -556,12 +629,41 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 	uint32_t avg_us  = lat_avg * period_us / period_ticks;
 	uint32_t max_us  = lat_max * period_us / period_ticks;
 
-	TC_PRINT("stage6: %s→DMA-ISR latency (n=%u, depth=1):\n"
+	TC_PRINT("stage6: %s→user-zl_cb latency (n=%u, depth=1):\n"
 		 "  ticks: min=%u  avg=%u  max=%u  (period=%u ticks)\n"
 		 "  time:  min=%u µs  avg=%u µs  max=%u µs\n",
 		 trigger_name, LATENCY_SAMPLES,
 		 lat_min, lat_avg, lat_max, period_ticks,
 		 min_us, avg_us, max_us);
+
+#if defined(CONFIG_DMA_YTM32_CH8_ZLI_TIMING)
+	TC_PRINT("stage6 DWT ZLI breakdown (n=%u, cycles):\n"
+		 "  eTMR period: %u cycles (%u µs)\n"
+		 "  DMA8 ZLI total:  min=%u  avg=%u  max=%u\n"
+		 "  vendor HAL IRQ:  min=%u  avg=%u  max=%u\n"
+		 "  vendor bridge:   min=%u  avg=%u  max=%u\n"
+		 "  ADC top-half:    min=%u  avg=%u  max=%u\n"
+		 "  DMA stop:        min=%u  avg=%u  max=%u\n"
+		 "  user zl_cb:      min=%u  avg=%u  max=%u\n"
+		 "  NVIC pend:       min=%u  avg=%u  max=%u\n"
+		 "  pend→notify ISR: min=%u  avg=%u  max=%u\n",
+		 LATENCY_SAMPLES,
+		 period_cpu_cyc, period_us,
+		 zli_total_min, zli_total_sum / LATENCY_SAMPLES, zli_total_max,
+		 hal_irq_min, hal_irq_sum / LATENCY_SAMPLES, hal_irq_max,
+		 vendor_bridge_min, vendor_bridge_sum / LATENCY_SAMPLES, vendor_bridge_max,
+		 adc_top_min, adc_top_sum / LATENCY_SAMPLES, adc_top_max,
+		 dma_stop_min, dma_stop_sum / LATENCY_SAMPLES, dma_stop_max,
+		 zlcb_min, zlcb_sum / LATENCY_SAMPLES, zlcb_max,
+		 nvic_pend_min, nvic_pend_sum / LATENCY_SAMPLES, nvic_pend_max,
+		 notify_lat_min, notify_lat_sum / LATENCY_SAMPLES, notify_lat_max);
+
+	zassert_true(zli_total_max <= period_cpu_cyc,
+		     "DMA8 ZLI path exceeded one eTMR period: "
+		     "max=%u cycles > period=%u cycles (%u µs > %u µs)",
+		     zli_total_max, period_cpu_cyc,
+		     k_cyc_to_us_near32(zli_total_max), period_us);
+#endif
 }
 
 /* ── stage 7: DMA ZLI bypasses irq_lock; normal cb is deferred ───────── */
