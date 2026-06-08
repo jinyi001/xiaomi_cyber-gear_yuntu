@@ -122,6 +122,37 @@ static void foc_isr(void *user_data)
 	}
 }
 
+/* ── test / benchmark helper ─────────────────────────────────────────── */
+
+/*
+ * Pure-math FOC step (declared in foc_loop.h, for unit tests / timing
+ * benchmarks only).  Mirrors the compute pipeline of foc_adc_dma_cb()
+ * line-for-line — Clarke → Park → InvPark → SVPWM — minus the hardware
+ * writes and the g_id_meas/g_iq_meas telemetry stores.  Keep in sync with
+ * foc_adc_dma_cb() / foc_update_pwm_from_sincos() above.
+ */
+void foc_math_step(float sin_e, float cos_e,
+		   float vq, float inv_vbus,
+		   float ia, float ib,
+		   float *out_da, float *out_db, float *out_dc)
+{
+	float Ialpha, Ibeta;
+
+	arm_clarke_f32(ia, ib, &Ialpha, &Ibeta);
+
+	float id, iq;
+
+	arm_park_f32(Ialpha, Ibeta, &id, &iq, sin_e, cos_e);
+	(void)id;
+	(void)iq;
+
+	float Valpha, Vbeta;
+
+	arm_inv_park_f32(0.0f, vq, &Valpha, &Vbeta, sin_e, cos_e);
+
+	svpwm(Valpha, Vbeta, inv_vbus, out_da, out_db, out_dc);
+}
+
 /* ── ADC channel setup ───────────────────────────────────────────────── */
 
 static int foc_setup_adc_channel(uint8_t channel)
@@ -129,7 +160,12 @@ static int foc_setup_adc_channel(uint8_t channel)
 	const struct adc_channel_cfg cfg = {
 		.gain             = ADC_GAIN_1,
 		.reference        = ADC_REF_VDD_1,
-		.acquisition_time = ADC_ACQ_TIME_DEFAULT,
+		/* sampleTime=4 ticks.  With the board's 100 Ω + 1 nF current-sense
+		 * filter, front-end settling is ~407 ns (τ=R·C=100 ns); the trigger_chain
+		 * hardware test verifies that the YTM32 ADC driver now preserves explicit
+		 * SMP values below the SDK default instead of clamping them back to 12.
+		 */
+		.acquisition_time = ADC_ACQ_TIME(ADC_ACQ_TIME_TICKS, 4),
 		.channel_id       = channel,
 		.differential     = 0,
 	};

@@ -19,12 +19,27 @@
 	};
 
 	/* CGU: board uses a 16 MHz crystal (X2, schematic Netlist_Schematic3).
-	 * RM §12.1: FXOSC range 4–40 MHz; fast-bus-divider=1 → core = 16 MHz.
-	 * FIRC (96 MHz) serves SPI3/DMA/TMU independently.
+	 * Run the core at the YTM32B1MD1 maximum (120 MHz) off a crystal-locked
+	 * PLL, matching the vendor configuration:
+	 *   finput  = FXOSC / refdiv = 16 MHz / 1 = 16 MHz   (limit 8-48 MHz)
+	 *   PLL out = finput * fbdiv / 2 = 16 * 15 / 2 = 120 MHz (limit 100-200)
+	 *   core    = PLL out / core-divider = 120 / 1 = 120 MHz (limit <=120)
+	 *   fast    = core / 1 = 120 MHz (limit <=120)
+	 *   slow    = fast / 3 = 40 MHz  (limit <=40; matches vendor config)
+	 * Limits are taken from the host tool (clock.ts) and enforced by
+	 * BUILD_ASSERT in clock_control_ytm32.c.  FIRC (96 MHz) still serves
+	 * SPI3/DMA/TMU independently.
 	 */
 	cgu {
 		fxosc-frequency = <16000000>;
-		core-clock = <16000000>;
+		system-clock-source = <YTM32_SYSTEM_CLOCK_SRC_PLL>;
+		pll-reference-clock = <YTM32_PLL_REF_FXOSC>;
+		pll-reference-divider = <1>;
+		pll-feedback-divider = <15>;
+		core-clock = <120000000>;
+		core-divider = <1>;
+		fast-bus-divider = <1>;
+		slow-bus-divider = <3>;
 	};
 
 	aliases {
@@ -98,6 +113,21 @@
 	ytmicro,hw-trigger-source = <YTM32_TMU_SRC_ETMR0_EXT_TRIG>;
 	ytmicro,tmu = <&tmu0>;
 	ytmicro,cim-trigger-select = <YTM32B1MD1_CIM_ADC0_TRIG_SEL_TMU_ADCCLK>;
+
+	/* ADC clock: source from 16 MHz FXOSC (crystal-accurate, same domain as the
+	 * eTMR/PLL, so ADC sampling is phase-coherent with the PWM carrier and does
+	 * not drift ±2–3.5 % against FIRC).
+	 *
+	 * Keep the ADC IPC functional clock at the raw 16 MHz FXOSC rate.  The ADC
+	 * module's internal CFG1.PRS divider remains the binding default 2, and the
+	 * vendor HAL uses n+1 semantics: FADC = 16 MHz / (2 + 1) = 5.33 MHz.
+	 * This is inside the HAL runtime window [2, 32] MHz and avoids the measured
+	 * 55 µs trigger→PWM-write path seen with the inherited ÷6 IPC divider.
+	 * The hardware-trigger arm sequence must wait for ADRDY first (errata E600006);
+	 * the ADC DMA driver enforces that before releasing the eTMR/TMU trigger gate.
+	 */
+	ytmicro,functional-clock-source = <YTM32_CLOCK_SRC_FXOSC>;
+	ytmicro,functional-clock-divider = <1>;
 };
 
 &spi3 {

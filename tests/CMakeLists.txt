@@ -36,7 +36,14 @@ if(DEFINED ZTEST_SUITE_FILTER)
         set(TEST_SOURCES src/test_adc_sample.c)
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "trigger_chain")
         # Staged eTMR -> TMU -> ADC -> DMA hardware-trigger chain tests.
-        set(TEST_SOURCES src/test_trigger_chain.c)
+        # foc_loop.c + angle_cache.c are linked for stage8 (in-chain FOC timing
+        # via foc_math_step); neither has boot-time side effects, so they are
+        # inert unless the test calls foc_init().
+        set(TEST_SOURCES src/test_trigger_chain.c ../src/foc/foc_loop.c ../src/foc/angle_cache.c)
+    elseif("${ZTEST_SUITE_FILTER}" STREQUAL "clock_tree")
+        # Clock-tree self-check: oscillators, PLL lock, source, frequencies,
+        # limits, and flash wait-states vs DTS intent + YTM32B1MD1 ceilings.
+        set(TEST_SOURCES src/test_clock_tree.c)
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "foc_openloop" OR
            "${ZTEST_SUITE_FILTER}" STREQUAL "foc_openloop_hw")
         # Open-loop rotation pipeline: pure math + hardware smoke (both in one file).
@@ -46,7 +53,7 @@ if(DEFINED ZTEST_SUITE_FILTER)
     else()
         message(FATAL_ERROR "Unknown ZTEST_SUITE_FILTER: ${ZTEST_SUITE_FILTER}. "
             "Valid values: as5047p gate_driver shared_bus foc_math pwm_ovf can_loopback "
-            "flash_rw adc_sample trigger_chain foc_openloop foc_openloop_hw")
+            "flash_rw adc_sample trigger_chain clock_tree foc_openloop foc_openloop_hw")
     endif()
 else()
     set(YTM32_TEST_EXPECTED_SUITE "all")
@@ -58,6 +65,7 @@ else()
         src/test_6edl7141.c
         src/test_shared_bus.c
         src/test_can_loopback.c
+        src/test_clock_tree.c
         ../src/foc/foc_loop.c
         ../src/foc/angle_cache.c
         # src/test_flash_rw.c  # excluded from "all" until Phase 2 flash driver lands;

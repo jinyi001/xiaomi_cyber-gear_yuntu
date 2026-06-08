@@ -44,12 +44,18 @@
 #include <zephyr/device.h>
 #include <zephyr/drivers/adc.h>
 #include <zephyr/drivers/adc/adc_ytm32.h>
+#include <zephyr/drivers/clock_control.h>
+#include <zephyr/drivers/pwm.h>
 #include <zephyr/drivers/pwm/pwm_ytm32_etmr.h>
 #include <zephyr/drivers/misc/ytm32_tmu.h>
 #include <zephyr/drivers/dma/ytm32_dma_zli_timing.h>
 #include <zephyr/dt-bindings/tmu/ytm32b1md1-tmu.h>
+#include <zephyr/sys/time_units.h>
 #include <zephyr/sys/util.h>
 #include <YTM32B1MD1.h>
+
+#include "arm_math.h"               /* arm_sin_cos_f32 (stage8 angle table) */
+#include "../../src/foc/foc_loop.h" /* foc_math_step, FOC_DUTY_MAX (stage8) */
 
 #define PWM_NODE DT_ALIAS(motor_pwm)
 #define ADC_NODE DT_NODELABEL(adc0)
@@ -58,7 +64,7 @@
 #define ETMR0_REG ((eTMR_Type *)DT_REG_ADDR(PWM_NODE))
 
 #define LATENCY_DEPTH      1U   /* depth=1: one trigger → one DMA interrupt */
-#define LATENCY_SAMPLES    8U
+#define LATENCY_SAMPLES    9999U
 
 #define ADC_RES_12BIT 12U
 #define ADC_MAX_CODE(res) ((1U << (res)) - 1U)
@@ -70,10 +76,84 @@
 static const struct device *pwm_dev(void) { return DEVICE_DT_GET(PWM_NODE); }
 static const struct device *adc_dev(void) { return DEVICE_DT_GET(ADC_NODE); }
 static const struct device *tmu_dev(void) { return DEVICE_DT_GET(TMU_NODE); }
+static const struct device *adc_clock_dev(void) { return DEVICE_DT_GET(DT_CLOCKS_CTLR(ADC_NODE)); }
+
+#define ADC_FUNC_CLOCK_ID      DT_CLOCKS_CELL(ADC_NODE, id)
+#define ADC_CFG1_PRS_VALUE()   ((ADC0->CFG1 & ADC_CFG1_PRS_MASK) >> ADC_CFG1_PRS_SHIFT)
+#define ADC_CFG1_STCNT_VALUE() ((ADC0->CFG1 & ADC_CFG1_STCNT_MASK) >> ADC_CFG1_STCNT_SHIFT)
+#define ADC_SMP_VALUE()        ((ADC0->SMP & ADC_SMP_SMP_MASK) >> ADC_SMP_SMP_SHIFT)
+
+static int adc_functional_clock_hz(uint32_t *hz)
+{
+	return clock_control_get_rate(adc_clock_dev(),
+				      (clock_control_subsys_t)ADC_FUNC_CLOCK_ID, hz);
+}
+
+static uint32_t adc_conversion_clock_hz(uint32_t func_hz)
+{
+	/* Vendor HAL semantics: ADC_DRV_ConfigConverter() asserts
+	 * FADC = func_clk / (1 + clockDivider), and ADC_SetClockDivide()
+	 * writes clockDivider directly to CFG1.PRS.  Do not use 2^PRS here.
+	 */
+	return func_hz / (ADC_CFG1_PRS_VALUE() + 1U);
+}
+
+static uint32_t adc_sequence_time_ns(uint32_t fadc_hz, uint32_t channels)
+{
+	/* RM timing model used by the vendor docs: startup = STCNT+1 ADCK,
+	 * sample = SMP+1 ADCK (HAL clips 0 to 1), conversion = 12 ADCK/channel.
+	 * Startup is paid once when the ADC is enabled/armed, not once per eTMR
+	 * trigger, so this helper returns the per-trigger sequence time.
+	 */
+	uint32_t sample_clocks = ADC_SMP_VALUE() + 1U;
+	uint32_t per_channel_clocks = sample_clocks + 12U;
+	uint64_t ns = (uint64_t)per_channel_clocks * channels * 1000000000ULL;
+
+	return (uint32_t)((ns + fadc_hz / 2U) / fadc_hz);
+}
+
+static void print_adc_clock_truth(const char *stage)
+{
+	uint32_t func_hz = 0U;
+	int ret = adc_functional_clock_hz(&func_hz);
+
+	zassert_equal(ret, 0, "clock_control_get_rate(adc0) failed: %d", ret);
+	zassert_true(func_hz > 0U, "adc0 functional clock is 0");
+
+	uint32_t fadc_hz = adc_conversion_clock_hz(func_hz);
+	uint32_t sample_ns = (uint32_t)(((uint64_t)(ADC_SMP_VALUE() + 1U) * 1000000000ULL
+				       + fadc_hz / 2U) / fadc_hz);
+	uint32_t startup_ns = (uint32_t)(((uint64_t)(ADC_CFG1_STCNT_VALUE() + 1U) * 1000000000ULL
+				        + fadc_hz / 2U) / fadc_hz);
+	uint32_t seq_ns = adc_sequence_time_ns(fadc_hz, DMA_CH_COUNT);
+
+	TC_PRINT("%s ADC clock truth: func=%u Hz  CFG1=0x%08x PRS=%u -> FADC=%u Hz "
+		 "(func/(PRS+1))  STCNT=%u (%u ns startup)  SMP=%u (%u ns sample)  "
+		 "%u-ch seq≈%u ns\n",
+		 stage, func_hz, ADC0->CFG1, ADC_CFG1_PRS_VALUE(), fadc_hz,
+		 ADC_CFG1_STCNT_VALUE(), startup_ns, ADC_SMP_VALUE(), sample_ns,
+		 DMA_CH_COUNT, seq_ns);
+}
 
 /* ── shared DMA callback ─────────────────────────────────────────────── */
 
 static K_SEM_DEFINE(g_dma_sem, 0, 8);
+
+/* Drain stale normal-callback semaphore tokens before starting a new timed
+ * sample.  With depth=1 and RAM-reload DMA, stage6/8 can produce one token per
+ * PWM period.  If the test thread falls behind (stage8's FOC path is heavy), a
+ * counting semaphore may retain old tokens; consuming one immediately after
+ * ytm32_dma_zli_timing_reset() would pair a stale token with a freshly reset
+ * timing snapshot and report snap.valid=false even though the ADC/DMA trigger
+ * chain is still alive.  Draining makes the following k_sem_take() correspond
+ * to a post-reset DMA interrupt.
+ */
+static void drain_dma_sem(void)
+{
+	while (k_sem_take(&g_dma_sem, K_NO_WAIT) == 0) {
+	}
+}
+
 static volatile uint8_t  g_dma_ch_count;
 static volatile uint16_t g_dma_depth;
 static volatile uint32_t g_dma_cb_count;
@@ -109,7 +189,10 @@ static int setup_channel(uint8_t ch)
 	const struct adc_channel_cfg cfg = {
 		.gain             = ADC_GAIN_1,
 		.reference        = ADC_REF_VDD_1,
-		.acquisition_time = ADC_ACQ_TIME_DEFAULT,
+		/* sampleTime=4 ticks (verified-working value).  Front-end 100 Ω + 1 nF
+		 * settles in ~407 ns (τ=R·C=100 ns), so SMP≈4 is the right order of
+		 * magnitude.  ADC clock tuning is blocked — see UNTESTED.md items 4-5. */
+		.acquisition_time = ADC_ACQ_TIME(ADC_ACQ_TIME_TICKS, 4),
 		.channel_id       = ch,
 		.differential     = 0,
 	};
@@ -148,11 +231,15 @@ static void ovf_counting_cb(void *user_data)
 	g_ovf_count++;
 }
 
-/* Calibration: capture CPU cycle timestamps for two consecutive OVFs. */
+/* Liveness/jitter probe: capture DWT timestamps for two consecutive OVFs. */
 static void cal_ovf_cb(void *user_data)
 {
 	ARG_UNUSED(user_data);
-	uint32_t t = k_cycle_get_32();
+	/* DWT->CYCCNT counts CPU core cycles.  The delta between two OVF
+	 * callbacks is useful as a jitter/liveness probe, but not as a stable
+	 * clock-frequency measurement because interrupt-entry latency varies.
+	 */
+	uint32_t t = DWT->CYCCNT;
 
 	if (g_cal_count == 0U) {
 		g_cal_t0 = t;
@@ -436,10 +523,7 @@ ZTEST(trigger_chain, test_stage5_hw_chain)
 			      "hw batch %u: ch_count=%u", i, g_dma_ch_count);
 		zassert_equal(g_dma_depth, DMA_DEPTH,
 			      "hw batch %u: depth=%u", i, g_dma_depth);
-		if (i + 1 < SOAK_BATCHES) {
-			zassert_equal(adc_ytm32_dma_resume(adc_dev()), 0,
-				      "hw batch %u: resume failed", i);
-		}
+		/* RAM-reload DMA: no resume needed — channel auto-restarts. */
 	}
 
 	uint32_t elapsed_us = k_cyc_to_us_near32(k_cycle_get_32() - t0);
@@ -474,10 +558,11 @@ ZTEST(trigger_chain, test_stage5_hw_chain)
 
 ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 {
-	/* Step 1: calibrate eTMR counter clock against CPU cycle counter.
-	 * Time two consecutive OVF interrupts → period in CPU cycles.
-	 * Read MOD-INIT+1 → inclusive eTMR period in counter ticks.
-	 * This avoids hard-coding any clock frequency.
+	/* Step 1: capture period geometry from hardware.
+	 * MOD-INIT+1 is the inclusive eTMR period in counter ticks.
+	 * The DWT timestamp delta from two OVF callbacks is printed only as a
+	 * jitter/liveness observation; it is not used for cycle→µs conversion
+	 * because interrupt-entry latency varies between the two callbacks.
 	 */
 	g_cal_count = 0U;
 	k_sem_reset(&g_dma_sem);
@@ -486,11 +571,34 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 	pwm_ytm32_register_ovf_cb(pwm_dev(), NULL, NULL);
 	zassert_equal(ret, 0, "calibration OVF timeout — eTMR not running");
 
-	uint32_t period_cpu_cyc = g_cal_t1 - g_cal_t0;
-	uint32_t period_us      = k_cyc_to_us_near32(period_cpu_cyc);
+	uint32_t observed_ovf_cyc = g_cal_t1 - g_cal_t0;
 	uint32_t init_val       = ETMR0_REG->INIT;
 	uint32_t mod_val        = ETMR0_REG->MOD;
 	uint32_t period_ticks   = mod_val - init_val + 1U;
+	/* Convert eTMR ticks and DWT cycles with their own clock domains.
+	 *
+	 * eTMR ticks use the PWM driver's counter clock (post-prescaler, derived
+	 * from the actual SCU status at init).  DWT->CYCCNT counts CPU core cycles,
+	 * so DWT durations must use sys_clock_hw_cycles_per_sec(), not the noisy
+	 * delta between two OVF ISR timestamps.  Keep observed_ovf_cyc only as a
+	 * debug value: it includes interrupt-entry jitter and can vary run to run.
+	 */
+	uint64_t etmr_clk_hz = 0U;
+	ret = pwm_get_cycles_per_sec(pwm_dev(), 0U, &etmr_clk_hz);
+	zassert_equal(ret, 0, "pwm_get_cycles_per_sec failed: %d", ret);
+	zassert_true(etmr_clk_hz > 0U, "eTMR counter clock is 0");
+	uint32_t dwt_clk_hz = sys_clock_hw_cycles_per_sec();
+	zassert_true(dwt_clk_hz > 0U, "DWT/core clock is 0");
+	uint32_t period_us = (uint32_t)(((uint64_t)period_ticks * 1000000ULL
+				       + etmr_clk_hz / 2U) / etmr_clk_hz);
+	uint32_t period_dwt_cyc = (uint32_t)(((uint64_t)period_ticks * dwt_clk_hz
+					     + etmr_clk_hz / 2U) / etmr_clk_hz);
+
+	TC_PRINT("stage6 cal debug: t0=%u t1=%u observed_ovf_cyc=%u "
+		 "period_dwt_cyc=%u ticks=%u etmr_clk=%llu dwt_clk=%u\n",
+		 g_cal_t0, g_cal_t1, observed_ovf_cyc,
+		 period_dwt_cyc, period_ticks,
+		 (unsigned long long)etmr_clk_hz, dwt_clk_hz);
 	uint32_t trigger_ref;
 	const char *trigger_name;
 
@@ -535,6 +643,7 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 	ytm32_dma_zli_timing_reset(8U);
 	ret = adc_ytm32_dma_start(adc_dev(), &cfg);
 	zassert_equal(ret, 0, "adc_ytm32_dma_start (latency) failed: %d", ret);
+	print_adc_clock_truth("stage6");
 
 	/* Step 3: collect LATENCY_SAMPLES measurements.
 	 * latency_ticks = CNT_at_DMA_ISR - counter value at the configured trigger.
@@ -556,11 +665,9 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 #endif
 
 	for (uint32_t i = 0U; i < LATENCY_SAMPLES; i++) {
-		if (i > 0U) {
-			ytm32_dma_zli_timing_reset(8U);
-			zassert_equal(adc_ytm32_dma_resume(adc_dev()), 0,
-				      "sample %u: resume failed", i);
-		}
+		ytm32_dma_zli_timing_reset(8U);
+		drain_dma_sem();
+		/* RAM-reload DMA: no resume — channel auto-restarts. */
 		ret = k_sem_take(&g_dma_sem, K_MSEC(100));
 		zassert_equal(ret, 0, "sample %u timed out", i);
 
@@ -638,7 +745,7 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 
 #if defined(CONFIG_DMA_YTM32_CH8_ZLI_TIMING)
 	TC_PRINT("stage6 DWT ZLI breakdown (n=%u, cycles):\n"
-		 "  eTMR period: %u cycles (%u µs)\n"
+		 "  eTMR period: %u DWT cycles (%u µs)\n"
 		 "  DMA8 ZLI total:  min=%u  avg=%u  max=%u\n"
 		 "  vendor HAL IRQ:  min=%u  avg=%u  max=%u\n"
 		 "  vendor bridge:   min=%u  avg=%u  max=%u\n"
@@ -648,7 +755,7 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 		 "  NVIC pend:       min=%u  avg=%u  max=%u\n"
 		 "  pend→notify ISR: min=%u  avg=%u  max=%u\n",
 		 LATENCY_SAMPLES,
-		 period_cpu_cyc, period_us,
+		 period_dwt_cyc, period_us,
 		 zli_total_min, zli_total_sum / LATENCY_SAMPLES, zli_total_max,
 		 hal_irq_min, hal_irq_sum / LATENCY_SAMPLES, hal_irq_max,
 		 vendor_bridge_min, vendor_bridge_sum / LATENCY_SAMPLES, vendor_bridge_max,
@@ -658,11 +765,18 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 		 nvic_pend_min, nvic_pend_sum / LATENCY_SAMPLES, nvic_pend_max,
 		 notify_lat_min, notify_lat_sum / LATENCY_SAMPLES, notify_lat_max);
 
-	zassert_true(zli_total_max <= period_cpu_cyc,
-		     "DMA8 ZLI path exceeded one eTMR period: "
-		     "max=%u cycles > period=%u cycles (%u µs > %u µs)",
-		     zli_total_max, period_cpu_cyc,
-		     k_cyc_to_us_near32(zli_total_max), period_us);
+	/* MIDTEN triggers at MOD/2 — FOC must complete within the remaining
+	 * half-period (MID → MOD).  Budget = period/2 in DWT cycles.
+	 */
+	uint32_t zli_max_us = (period_dwt_cyc > 0U)
+		? (uint32_t)(((uint64_t)zli_total_max * period_us) / period_dwt_cyc)
+		: 0U;
+
+	zassert_true(zli_total_max <= period_dwt_cyc / 2U,
+		     "DMA8 ZLI path exceeded half eTMR period (MID→MOD budget): "
+		     "max=%u cycles > budget=%u cycles (%u µs > %u µs)",
+		     zli_total_max, period_dwt_cyc / 2U,
+		     zli_max_us, period_us / 2U);
 #endif
 }
 
@@ -718,4 +832,285 @@ ZTEST(trigger_chain, test_stage7_dma_zli_during_irq_lock)
 		      "normal DMA cb ran while irq_lock was active — notify callback is not deferred");
 	zassert_equal(ret, 0, "normal DMA callback did not run after irq_unlock");
 	zassert_true(g_notify_lock_count > 0U, "normal DMA callback never ran");
+}
+
+/* ── stage 8: FOC current-loop compute inside the live trigger chain ──── */
+
+/*
+ * stage8 runs the real FOC math (foc_math_step) inside the ADC-DMA zero-latency
+ * callback of a live eTMR→TMU→ADC→DMA chain, so the measured cost includes what
+ * an offline benchmark cannot: ADC→DMA→ISR-entry latency, FPU lazy-stacking on
+ * the first float use inside the ZLI ISR, and preemption relative to the eTMR
+ * OVF ISR.  The ADC driver already brackets the zl_cb with DWT marks
+ * (ZL_CB_BEGIN/END), so the FOC cost lands in snap.zl_cb_{begin,end} with no
+ * driver changes.  This also prototypes moving the production foc_adc_dma_cb
+ * logic onto the zl_cb path and validates that floating point is usable from a
+ * prio-0 zero-latency ISR.
+ */
+#define FOC_TAB_SIZE       256U
+#define FOC_WARMUP_SAMPLES 8U              /* one-shot FPU/ZLI startup outliers */
+#define FOC_FAKE_VQ        6.0f            /* quadrature voltage command (V) */
+#define FOC_FAKE_INV_VBUS  (1.0f / 24.0f) /* 1 / nominal 24 V PVDD bus */
+#define FOC_FAKE_ADC_ZERO  2048.0f        /* 12-bit mid-scale = zero current */
+#define FOC_FAKE_ADC_SCALE 0.01f          /* arbitrary LSB->A; cost is data-independent */
+
+static float g_foc_sin_tab[FOC_TAB_SIZE];
+static float g_foc_cos_tab[FOC_TAB_SIZE];
+static volatile uint16_t g_foc_idx;
+static volatile float    g_foc_da, g_foc_db, g_foc_dc;
+static volatile uint32_t g_foc_cnt_entry;  /* eTMR CNT at zl_cb entry  */
+static volatile uint32_t g_foc_cnt_exit;   /* eTMR CNT after PWM write */
+
+/*
+ * Zero-latency FOC callback.  Runs in the DMA top-half (NVIC prio 0, never
+ * masked by irq_lock).  MUST NOT use Zephyr kernel APIs — only float math and
+ * register writes, which is exactly the production current-loop work.
+ */
+static void foc_zl_cb(const struct device *dev, uint16_t *buf,
+		      uint8_t ch_count, uint16_t depth, void *user_data)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(ch_count);
+	ARG_UNUSED(depth);
+	ARG_UNUSED(user_data);
+
+	g_foc_cnt_entry = ETMR0_REG->CNT;
+
+	/* Fake rotor angle: read precomputed sin/cos (mirrors angle_cache_get_sincos). */
+	uint16_t idx = g_foc_idx;
+	float sin_e = g_foc_sin_tab[idx];
+	float cos_e = g_foc_cos_tab[idx];
+
+	/* Real ADC samples from the DMA buffer, scaled by fake calibration
+	 * (mirrors foc_current_from_adc).  Uncalibrated values are fine — the FOC
+	 * cycle cost is effectively data-independent.
+	 */
+	float ia = ((float)buf[0] - FOC_FAKE_ADC_ZERO) * FOC_FAKE_ADC_SCALE;
+	float ib = ((float)buf[1] - FOC_FAKE_ADC_ZERO) * FOC_FAKE_ADC_SCALE;
+
+	float da, db, dc;
+
+	foc_math_step(sin_e, cos_e, FOC_FAKE_VQ, FOC_FAKE_INV_VBUS, ia, ib, &da, &db, &dc);
+
+	/* Real actuation: write the three duties to the eTMR shadow registers. */
+	pwm_ytm32_update_3phase_isr(pwm_dev(),
+				    (uint16_t)(da * (float)FOC_DUTY_MAX),
+				    (uint16_t)(db * (float)FOC_DUTY_MAX),
+				    (uint16_t)(dc * (float)FOC_DUTY_MAX));
+
+	g_foc_da = da;
+	g_foc_db = db;
+	g_foc_dc = dc;
+	g_foc_idx = (uint16_t)((idx + 1U) & (FOC_TAB_SIZE - 1U));
+	g_foc_cnt_exit = ETMR0_REG->CNT;
+	g_dma_cb_count++;
+}
+
+ZTEST(trigger_chain, test_stage8_foc_in_chain)
+{
+	/* Step 1: period geometry (same derivation as stage6). */
+	uint32_t init_val     = ETMR0_REG->INIT;
+	uint32_t mod_val      = ETMR0_REG->MOD;
+	uint32_t period_ticks = mod_val - init_val + 1U;
+
+	zassert_true(period_ticks > 0U, "invalid eTMR period");
+
+	uint64_t etmr_clk_hz = 0U;
+	int ret = pwm_get_cycles_per_sec(pwm_dev(), 0U, &etmr_clk_hz);
+
+	zassert_equal(ret, 0, "pwm_get_cycles_per_sec failed: %d", ret);
+	zassert_true(etmr_clk_hz > 0U, "eTMR counter clock is 0");
+
+	uint32_t dwt_clk_hz = sys_clock_hw_cycles_per_sec();
+
+	zassert_true(dwt_clk_hz > 0U, "DWT/core clock is 0");
+
+	uint32_t period_us = (uint32_t)(((uint64_t)period_ticks * 1000000ULL
+				       + etmr_clk_hz / 2U) / etmr_clk_hz);
+	uint32_t period_dwt_cyc = (uint32_t)(((uint64_t)period_ticks * dwt_clk_hz
+					     + etmr_clk_hz / 2U) / etmr_clk_hz);
+
+	uint32_t trigger_ref;
+
+#if ADC_HW_TRIG_SRC == YTM32_TMU_SRC_ETMR0_INIT_TRIG
+	trigger_ref = init_val + 1U;
+#elif ADC_HW_TRIG_SRC == YTM32_TMU_SRC_ETMR0_EXT_TRIG
+	trigger_ref = ETMR0_REG->MID;
+#else
+	ztest_test_skip();
+	return;
+#endif
+	/* Compute window: trigger -> current period's MOD (when shadow duties latch
+	 * at the MOD→INIT transition).  Trigger fires at MID (half-period), so the
+	 * deadline is MID→MOD = half the period.
+	 */
+	uint32_t deadline_ticks = period_ticks - trigger_ref;
+
+	/* Step 2: build a fake rotor-angle sin/cos table over one electrical rev.
+	 * Done in thread context so arm_sin_cos_f32 never runs in the hot path —
+	 * production reads cached sin/cos, so the zl_cb only does a table read.
+	 */
+	for (uint32_t i = 0U; i < FOC_TAB_SIZE; i++) {
+		float deg = (float)i * (360.0f / (float)FOC_TAB_SIZE) - 180.0f;
+
+		arm_sin_cos_f32(deg, &g_foc_sin_tab[i], &g_foc_cos_tab[i]);
+	}
+	g_foc_idx = 0U;
+
+	/* Step 3: start the hardware-triggered chain with FOC in the zl_cb. */
+	zassert_equal(setup_channel(0), 0, "channel 0 setup failed");
+	zassert_equal(setup_channel(1), 0, "channel 1 setup failed");
+
+	struct adc_ytm32_dma_config cfg = {
+		.channels   = DMA_CHANNELS,
+		.trigger    = ADC_YTM32_DMA_TRIGGER_HARDWARE,
+		.resolution = ADC_RES_12BIT,
+		.buf        = g_latency_buf,
+		.depth      = LATENCY_DEPTH,
+		.zl_cb      = foc_zl_cb,          /* FOC runs here, in the ZLI ISR */
+		.cb         = latency_notify_cb,  /* k_sem_give from normal context */
+		.user_data  = NULL,
+	};
+
+	memset(g_latency_buf, 0, sizeof(g_latency_buf));
+	k_sem_reset(&g_dma_sem);
+	g_dma_cb_count = 0U;
+
+	ytm32_dma_zli_timing_reset(8U);
+	ret = adc_ytm32_dma_start(adc_dev(), &cfg);
+	zassert_equal(ret, 0, "adc_ytm32_dma_start (foc) failed: %d", ret);
+	print_adc_clock_truth("stage8");
+
+	/* Capture live ADC timing registers while the converter is still configured.
+	 * adc_ytm32_dma_stop() disables/resets the ADC path, so reading CFG1/SMP after
+	 * stop would report reset/default values rather than the values measured here.
+	 */
+	uint32_t adc_func_hz = 0U;
+	int clk_ret = adc_functional_clock_hz(&adc_func_hz);
+
+	zassert_equal(clk_ret, 0, "clock_control_get_rate(adc0) failed: %d", clk_ret);
+	zassert_true(adc_func_hz > 0U, "adc0 functional clock is 0");
+	uint32_t adc_prs = ADC_CFG1_PRS_VALUE();
+	uint32_t adc_smp = ADC_SMP_VALUE();
+	uint32_t adc_fadc_hz = adc_func_hz / (adc_prs + 1U);
+	uint32_t adc_sample_ns = (uint32_t)(((uint64_t)(adc_smp + 1U) * 1000000000ULL
+					 + adc_fadc_hz / 2U) / adc_fadc_hz);
+	uint32_t adc_seq_ns = adc_sequence_time_ns(adc_fadc_hz, DMA_CH_COUNT);
+
+	/* Step 4: collect LATENCY_SAMPLES cycle counts + deadline outcomes. */
+	uint32_t foc_min = UINT32_MAX, foc_max = 0U, foc_sum = 0U;  /* zl_cb (FOC)  */
+	uint32_t tot_min = UINT32_MAX, tot_max = 0U, tot_sum = 0U;  /* full ZLI ISR */
+	uint32_t adc_min = UINT32_MAX, adc_max = 0U, adc_sum = 0U;  /* ADC top-half */
+	uint32_t miss = 0U, worst_done = 0U;
+	struct ytm32_dma_zli_timing_snapshot snap;
+
+	for (uint32_t sample = 0U; sample < LATENCY_SAMPLES + FOC_WARMUP_SAMPLES; sample++) {
+		ytm32_dma_zli_timing_reset(8U);
+		drain_dma_sem();
+		/* RAM-reload DMA: no resume — channel auto-restarts. */
+		ret = k_sem_take(&g_dma_sem, K_MSEC(100));
+		zassert_equal(ret, 0, "sample %u timed out", sample);
+
+		ytm32_dma_zli_timing_snapshot(&snap);
+		zassert_true(snap.valid, "sample %u: ZLI timing snapshot invalid", sample);
+
+		if (sample < FOC_WARMUP_SAMPLES) {
+			continue;
+		}
+
+		uint32_t d;
+
+		d = snap.zl_cb_end - snap.zl_cb_begin;
+		foc_min = MIN(foc_min, d);
+		foc_max = MAX(foc_max, d);
+		foc_sum += d;
+
+		d = snap.irq_exit - snap.irq_entry;
+		tot_min = MIN(tot_min, d);
+		tot_max = MAX(tot_max, d);
+		tot_sum += d;
+
+		d = snap.adc_dma_cb_exit - snap.adc_dma_cb_entry;
+		adc_min = MIN(adc_min, d);
+		adc_max = MAX(adc_max, d);
+		adc_sum += d;
+
+		/* Real deadline: ticks from trigger to PWM-write-done.  Use the entry
+		 * counter to disambiguate wraparound: if the DMA/FOC callback entered
+		 * before trigger_ref, it is already in the next PWM cycle relative to the
+		 * trigger that produced this conversion.  In that case an exit_cnt greater
+		 * than trigger_ref is still late-by-one-period, not a same-cycle result.
+		 */
+		uint32_t entry_cnt = g_foc_cnt_entry;
+		uint32_t exit_cnt = g_foc_cnt_exit;
+		bool wrapped_after_trigger = (entry_cnt < trigger_ref) ||
+					  (exit_cnt < entry_cnt);
+		uint32_t done_ticks = wrapped_after_trigger
+			? (period_ticks - trigger_ref + exit_cnt)
+			: (exit_cnt - trigger_ref);
+
+		worst_done = MAX(worst_done, done_ticks);
+		if (done_ticks > deadline_ticks) {
+			miss++;
+		}
+	}
+
+	adc_ytm32_dma_stop(adc_dev());
+
+	/* Output sanity: SVPWM duties must be valid [0,1] (also catches NaN). */
+	zassert_true(g_foc_da >= 0.0f && g_foc_da <= 1.0f, "da=%d/1000 out of range",
+		     (int)(g_foc_da * 1000.0f));
+	zassert_true(g_foc_db >= 0.0f && g_foc_db <= 1.0f, "db=%d/1000 out of range",
+		     (int)(g_foc_db * 1000.0f));
+	zassert_true(g_foc_dc >= 0.0f && g_foc_dc <= 1.0f, "dc=%d/1000 out of range",
+		     (int)(g_foc_dc * 1000.0f));
+
+	uint32_t foc_max_us = (uint32_t)(((uint64_t)foc_max * 1000000ULL
+					+ dwt_clk_hz / 2U) / dwt_clk_hz);
+	uint32_t tot_max_us = (uint32_t)(((uint64_t)tot_max * 1000000ULL
+					+ dwt_clk_hz / 2U) / dwt_clk_hz);
+	uint32_t window_us  = (uint32_t)(((uint64_t)deadline_ticks * 1000000ULL
+					+ etmr_clk_hz / 2U) / etmr_clk_hz);
+	/* Worst-case end-to-end: trigger → PWM-write-done, in µs. */
+	uint32_t worst_done_us = (uint32_t)(((uint64_t)worst_done * 1000000ULL
+					     + etmr_clk_hz / 2U) / etmr_clk_hz);
+
+	TC_PRINT("stage8 FOC-in-chain (n=%u, warmup=%u), eTMR period=%u DWT cyc (%u µs):\n"
+		 "  ADC: PRS=%u -> FADC=%u Hz, SMP=%u -> TSAMPLE=%u ns, "
+		 "%u-ch seq≈%u ns\n"
+		 "  FOC compute (zl_cb): min=%u  avg=%u  max=%u cyc  (max=%u µs)\n"
+		 "  ADC top-half:        min=%u  avg=%u  max=%u cyc\n"
+		 "  full ZLI ISR:        min=%u  avg=%u  max=%u cyc  (max=%u µs)\n"
+		 "  half-period budget:  %u cyc (%u µs)\n",
+		 LATENCY_SAMPLES, FOC_WARMUP_SAMPLES, period_dwt_cyc, period_us,
+		 adc_prs, adc_fadc_hz, adc_smp, adc_sample_ns,
+		 DMA_CH_COUNT, adc_seq_ns,
+		 foc_min, foc_sum / LATENCY_SAMPLES, foc_max, foc_max_us,
+		 adc_min, adc_sum / LATENCY_SAMPLES, adc_max,
+		 tot_min, tot_sum / LATENCY_SAMPLES, tot_max, tot_max_us,
+		 period_dwt_cyc / 2U, period_us / 2U);
+
+	TC_PRINT("stage8 DEADLINE (trigger→ADC+FOC+PWM-write-done vs trigger→MOD):\n"
+		 "  window=%u ticks (%u µs)  worst-done=%u ticks (%u µs)  "
+		 "met=%u/%u  missed=%u/%u\n",
+		 deadline_ticks, window_us, worst_done, worst_done_us,
+		 LATENCY_SAMPLES - miss, LATENCY_SAMPLES, miss, LATENCY_SAMPLES);
+
+	/* Full pipeline assertion: ADC sampling + conversion + FOC compute + PWM
+	 * write must all complete before the next MOD reload (when duties latch).
+	 * ADC timing is printed from live registers above (func clock via
+	 * clock_control_get_rate(), FADC = func/(CFG1.PRS+1)); a miss means the
+	 * ISR entry latency (ADC→DMA IRQ) was too large, OR FOC compute overran.
+	 */
+	zassert_equal(miss, 0U,
+		      "full pipeline missed deadline %u/%u times — "
+		      "worst=%u ticks (%u µs) vs window=%u ticks (%u µs); "
+		      "ADC acq too slow or FOC+FIFO-exceeded budget",
+		      miss, LATENCY_SAMPLES,
+		      worst_done, worst_done_us, deadline_ticks, window_us);
+
+	zassert_true(tot_max <= period_dwt_cyc / 2U,
+		     "full ZLI ISR (ADC top-half + FOC) exceeded half eTMR period: "
+		     "max=%u cyc > budget=%u cyc (%u µs > %u µs)",
+		     tot_max, period_dwt_cyc / 2U, tot_max_us, period_us / 2U);
 }
