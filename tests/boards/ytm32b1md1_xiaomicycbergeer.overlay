@@ -37,6 +37,13 @@
 	#io-channel-cells = <1>;
 	pinctrl-0 = <&adc0_default>;
 	pinctrl-names = "default";
+
+	/* trigger_chain FADC sweep: board supplies ADC IPC = FXOSC 16 MHz.
+	 * PRS=0 gives FADC=16 MHz (HAL n+1 semantics); STCNT=32
+	 * gives 33/16MHz = 2.06 us startup, satisfying the 2 us t_STAB.
+	 */
+	ytmicro,adc-clock-divider = <0>;
+	ytmicro,adc-start-time = <32>;
 };
 
 &etmr0 {

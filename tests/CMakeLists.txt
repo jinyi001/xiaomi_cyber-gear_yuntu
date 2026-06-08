@@ -40,6 +40,9 @@ if(DEFINED ZTEST_SUITE_FILTER)
         # via foc_math_step); neither has boot-time side effects, so they are
         # inert unless the test calls foc_init().
         set(TEST_SOURCES src/test_trigger_chain.c ../src/foc/foc_loop.c ../src/foc/angle_cache.c)
+        if(DEFINED TRIGGER_CHAIN_ADC_SMP_TICKS)
+            add_compile_definitions(TRIGGER_CHAIN_ADC_SMP_TICKS=${TRIGGER_CHAIN_ADC_SMP_TICKS})
+        endif()
     elseif("${ZTEST_SUITE_FILTER}" STREQUAL "clock_tree")
         # Clock-tree self-check: oscillators, PLL lock, source, frequencies,
         # limits, and flash wait-states vs DTS intent + YTM32B1MD1 ceilings.
