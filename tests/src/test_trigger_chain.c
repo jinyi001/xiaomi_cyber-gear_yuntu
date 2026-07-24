@@ -166,6 +166,8 @@ static uint16_t g_dma_buf[DMA_CH_COUNT * DMA_DEPTH];
 /* stage6: latency measurement */
 static uint16_t          g_latency_buf[DMA_CH_COUNT * LATENCY_DEPTH];
 static volatile uint32_t g_dma_cnt;    /* eTMR CNT read at DMA ISR entry */
+static volatile uint32_t g_lat_cnt_entry; /* eTMR CNT at stage6 zl_cb entry */
+static volatile uint32_t g_lat_cnt_exit;  /* eTMR CNT after stage6 PWM write */
 static volatile uint32_t g_cal_t0;     /* CPU cycle at first OVF */
 static volatile uint32_t g_cal_t1;     /* CPU cycle at second OVF */
 static volatile uint8_t  g_cal_count;  /* counts OVF firings during calibration */
@@ -276,6 +278,36 @@ static void latency_zl_cb(const struct device *dev, uint16_t *buf,
 	if (g_irq_lock_active) {
 		g_zli_during_lock = true;
 	}
+}
+
+/*
+ * stage6 zero-latency callback: same actuation shape as stage8's foc_zl_cb
+ * (record entry CNT, write the three PWM duties, record exit CNT) but WITHOUT
+ * the FOC math, so stage6 measures the bare datapath's trigger→PWM-write-done
+ * latency.  Writes a neutral mid-scale duty on all three phases (equal duties =
+ * no net motor drive).  Runs in the ZL DMA ISR (NVIC prio 0, never masked):
+ * register writes only, no Zephyr kernel APIs.
+ */
+static void latency_pwm_zl_cb(const struct device *dev, uint16_t *buf,
+			      uint8_t ch_count, uint16_t depth, void *user_data)
+{
+	ARG_UNUSED(dev);
+	ARG_UNUSED(buf);
+	ARG_UNUSED(user_data);
+
+	uint32_t entry = ETMR0_REG->CNT;
+
+	g_lat_cnt_entry = entry;
+	g_dma_cnt = entry;   /* trigger→ISR-entry latency (diagnostic, unchanged) */
+
+	/* Real actuation: write three equal mid-scale duties — mirrors the PWM-write
+	 * cost of stage8's foc_zl_cb without computing FOC. */
+	pwm_ytm32_update_3phase_isr(pwm_dev(), FOC_DUTY_MID, FOC_DUTY_MID, FOC_DUTY_MID);
+
+	g_dma_ch_count = ch_count;
+	g_dma_depth    = depth;
+	g_dma_cb_count++;
+	g_lat_cnt_exit = ETMR0_REG->CNT;
 }
 
 /*
@@ -625,6 +657,13 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 
 	zassert_true(period_ticks > 0U, "invalid eTMR period");
 
+	/* Deadline window: trigger → current period's MOD (when shadow duties latch
+	 * at MOD→INIT).  EXT_TRIG fires at MID (half-period) so the budget is MID→MOD
+	 * = half the period — same model as stage8.
+	 */
+	uint32_t deadline_ticks = period_ticks - trigger_ref;
+	uint32_t miss = 0U, worst_done = 0U;
+
 	/* Step 2: start hardware-triggered DMA with depth=1 so each eTMR trigger
 	 * produces exactly one DMA interrupt, giving a true per-trigger latency.
 	 */
@@ -637,7 +676,7 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 		.resolution = ADC_RES_12BIT,
 		.buf        = g_latency_buf,
 		.depth      = LATENCY_DEPTH,
-		.zl_cb      = latency_zl_cb,      /* reads CNT at DMA ISR entry */
+		.zl_cb      = latency_pwm_zl_cb,  /* CNT entry + PWM write + CNT exit */
 		.cb         = latency_notify_cb,  /* k_sem_give from normal callback */
 		.user_data  = NULL,
 	};
@@ -667,6 +706,7 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 	uint32_t hal_irq_min = UINT32_MAX, hal_irq_max = 0U, hal_irq_sum = 0U;
 	uint32_t vendor_bridge_min = UINT32_MAX, vendor_bridge_max = 0U, vendor_bridge_sum = 0U;
 	uint32_t notify_lat_min = UINT32_MAX, notify_lat_max = 0U, notify_lat_sum = 0U;
+	uint32_t notify_captured = 0U;
 	struct ytm32_dma_zli_timing_snapshot snap;
 #endif
 
@@ -684,6 +724,24 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 		lat_min = MIN(lat_min, lat_ticks);
 		lat_max = MAX(lat_max, lat_ticks);
 		lat_sum += lat_ticks;
+
+		/* trigger→PWM-write-done deadline (same wraparound disambiguation as
+		 * stage8): if the callback entered before trigger_ref, or the counter
+		 * wrapped between entry and exit, this conversion's write lands in the
+		 * next PWM cycle relative to its trigger.
+		 */
+		uint32_t entry_cnt = g_lat_cnt_entry;
+		uint32_t exit_cnt = g_lat_cnt_exit;
+		bool wrapped_after_trigger = (entry_cnt < trigger_ref) ||
+					  (exit_cnt < entry_cnt);
+		uint32_t done_ticks = wrapped_after_trigger
+			? (period_ticks - trigger_ref + exit_cnt)
+			: (exit_cnt - trigger_ref);
+
+		worst_done = MAX(worst_done, done_ticks);
+		if (done_ticks > deadline_ticks) {
+			miss++;
+		}
 
 #if defined(CONFIG_DMA_YTM32_CH8_ZLI_TIMING)
 		ytm32_dma_zli_timing_snapshot(&snap);
@@ -730,6 +788,7 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 			notify_lat_min = MIN(notify_lat_min, d);
 			notify_lat_max = MAX(notify_lat_max, d);
 			notify_lat_sum += d;
+			notify_captured++;
 		}
 #endif
 	}
@@ -748,6 +807,23 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 		 trigger_name, LATENCY_SAMPLES,
 		 lat_min, lat_avg, lat_max, period_ticks,
 		 min_us, avg_us, max_us);
+
+	uint32_t window_us = (uint32_t)(((uint64_t)deadline_ticks * 1000000ULL
+					+ etmr_clk_hz / 2U) / etmr_clk_hz);
+	uint32_t worst_done_us = (uint32_t)(((uint64_t)worst_done * 1000000ULL
+					    + etmr_clk_hz / 2U) / etmr_clk_hz);
+
+	TC_PRINT("stage6 DEADLINE (trigger→PWM-write-done vs trigger→MOD):\n"
+		 "  window=%u ticks (%u µs)  worst-done=%u ticks (%u µs)  "
+		 "met=%u/%u  missed=%u/%u\n",
+		 deadline_ticks, window_us, worst_done, worst_done_us,
+		 LATENCY_SAMPLES - miss, LATENCY_SAMPLES, miss, LATENCY_SAMPLES);
+
+	zassert_equal(miss, 0U,
+		      "trigger→PWM-write-done missed deadline %u/%u times — "
+		      "worst=%u ticks (%u µs) vs window=%u ticks (%u µs)",
+		      miss, LATENCY_SAMPLES,
+		      worst_done, worst_done_us, deadline_ticks, window_us);
 
 #if defined(CONFIG_DMA_YTM32_CH8_ZLI_TIMING)
 	TC_PRINT("stage6 DWT ZLI breakdown (n=%u, cycles):\n"
@@ -783,6 +859,18 @@ ZTEST(trigger_chain, test_stage6_hw_trigger_latency)
 		     "max=%u cycles > budget=%u cycles (%u µs > %u µs)",
 		     zli_total_max, period_dwt_cyc / 2U,
 		     zli_max_us, period_us / 2U);
+
+	/* notify (normal-prio) ISR must follow the ZLI NVIC pend within one eTMR
+	 * period; a chronically late notify path would otherwise stay hidden behind
+	 * the 100 ms k_sem_take timeout and let the test "barely pass". */
+	zassert_true(notify_captured >= LATENCY_SAMPLES / 2U,
+		     "pend→notify ISR latency captured only %u/%u times — notify path "
+		     "not exercised, assertion would be vacuous",
+		     notify_captured, LATENCY_SAMPLES);
+	zassert_true(notify_lat_max <= period_dwt_cyc,
+		     "pend→notify ISR latency exceeded one eTMR period: max=%u cycles "
+		     "> budget=%u cycles — notify callback chronically delayed",
+		     notify_lat_max, period_dwt_cyc);
 #endif
 }
 
@@ -1007,6 +1095,7 @@ ZTEST(trigger_chain, test_stage8_foc_in_chain)
 	uint32_t foc_min = UINT32_MAX, foc_max = 0U, foc_sum = 0U;  /* zl_cb (FOC)  */
 	uint32_t tot_min = UINT32_MAX, tot_max = 0U, tot_sum = 0U;  /* full ZLI ISR */
 	uint32_t adc_min = UINT32_MAX, adc_max = 0U, adc_sum = 0U;  /* ADC top-half */
+	uint32_t notify_lat_max = 0U, notify_captured = 0U;        /* pend→notify ISR */
 	uint32_t miss = 0U, worst_done = 0U;
 	struct ytm32_dma_zli_timing_snapshot snap;
 
@@ -1040,6 +1129,12 @@ ZTEST(trigger_chain, test_stage8_foc_in_chain)
 		adc_min = MIN(adc_min, d);
 		adc_max = MAX(adc_max, d);
 		adc_sum += d;
+
+		if (snap.notify_isr_entry > snap.nvic_pend_end) {
+			d = snap.notify_isr_entry - snap.nvic_pend_end;
+			notify_lat_max = MAX(notify_lat_max, d);
+			notify_captured++;
+		}
 
 		/* Real deadline: ticks from trigger to PWM-write-done.  Use the entry
 		 * counter to disambiguate wraparound: if the DMA/FOC callback entered
@@ -1114,6 +1209,18 @@ ZTEST(trigger_chain, test_stage8_foc_in_chain)
 		      "ADC acq too slow or FOC+FIFO-exceeded budget",
 		      miss, LATENCY_SAMPLES,
 		      worst_done, worst_done_us, deadline_ticks, window_us);
+
+	/* notify (normal-prio) ISR must follow the ZLI NVIC pend within one eTMR
+	 * period; a chronically late notify path would otherwise stay hidden behind
+	 * the 100 ms k_sem_take timeout and let the test "barely pass". */
+	zassert_true(notify_captured >= LATENCY_SAMPLES / 2U,
+		     "pend→notify ISR latency captured only %u/%u times — notify path "
+		     "not exercised, assertion would be vacuous",
+		     notify_captured, LATENCY_SAMPLES);
+	zassert_true(notify_lat_max <= period_dwt_cyc,
+		     "pend→notify ISR latency exceeded one eTMR period: max=%u cycles "
+		     "> budget=%u cycles — notify callback chronically delayed",
+		     notify_lat_max, period_dwt_cyc);
 
 	/* DWT brackets are diagnostic only here.  The functional deadline is measured
 	 * with eTMR CNT at the actual PWM write point above; occasional DWT outliers can

@@ -123,6 +123,10 @@
 	 * vendor HAL uses n+1 semantics: FADC = 16 MHz / (2 + 1) = 5.33 MHz.
 	 * This is inside the HAL runtime window [2, 32] MHz and avoids the measured
 	 * 55 µs trigger→PWM-write path seen with the inherited ÷6 IPC divider.
+	 * NOTE: this 5.33 MHz figure is the production/standalone board config.  The
+	 * trigger_chain test overlay (app/tests/boards/ytm32b1md1_xiaomicycbergeer.overlay)
+	 * overrides ytmicro,adc-clock-divider=0 → PRS=0 → FADC=16 MHz for its latency
+	 * sweep, so live CFG1.PRS read during that suite is 0, not 2.
 	 * The hardware-trigger arm sequence must wait for ADRDY first (errata E600006);
 	 * the ADC DMA driver enforces that before releasing the eTMR/TMU trigger gate.
 	 */
